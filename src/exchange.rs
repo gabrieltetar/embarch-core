@@ -39,6 +39,11 @@ pub const DEFAULT_TIMEOUT_MS: u64 = 2_000;
 /// a firmware image goes through `/flash` or `/bootload`.
 pub const MAX_WRITE_BYTES: usize = 4096;
 
+const _: () = assert!(
+    MAX_WRITE_BYTES == embarch_topology::hardware::instrument::MAX_SAFE_OFF_LINE_LEN,
+    "topology's safe-off line cap and Core's write cap must be equal"
+);
+
 /// Ceiling on what one exchange reads: a console spamming one line forever
 /// cannot grow the reply, or hold `hw_lock`, past this.
 pub const MAX_READ_BYTES: usize = 256 * 1024;
