@@ -88,10 +88,6 @@ pub struct MemReadResponse {
     pub chip: String,
     pub probe_serial: String,
     pub ranges: Vec<RangeRead>,
-    /// **Deprecated, kept one release (decision 97).** `true` when the core was running and the
-    /// read halted it, so `false` meant "the core was already halted" and never "running". Read
-    /// `found` and `left` instead.
-    pub halted: bool,
     /// How long this read's own halt lasted, in microseconds; 0 when it was already halted. The
     /// identity gate's halt is not in it.
     pub halted_us: u64,
@@ -266,7 +262,6 @@ pub fn run(chip: &str, probe_serial: &str, role: &str, req: &MemReadRequest) -> 
         chip: chip.to_string(),
         probe_serial: probe_serial.to_string(),
         ranges: out.ranges,
-        halted: out.halts > 0,
         halted_us: out.halted_us,
         found: out.found,
         left: out.left,
@@ -729,20 +724,19 @@ mod tests {
     }
 
     #[test]
-    fn mem_read_json_keeps_the_old_fields_and_adds_the_new() {
+    fn mem_read_json_names_found_left_and_halt_count_and_no_longer_halted() {
         let v = serde_json::to_value(MemReadResponse {
             role: "dut".into(),
             chip: "c".into(),
             probe_serial: "p".into(),
             ranges: vec![],
-            halted: true,
             halted_us: 15_000,
             found: RunState::Running,
             left: RunState::Running,
             halt_count: 2,
         })
         .unwrap();
-        assert_eq!(v["halted"], true);
+        assert!(v.get("halted").is_none());
         assert_eq!(v["halted_us"], 15_000);
         assert_eq!((v["found"].as_str(), v["left"].as_str(), v["halt_count"].as_u64()), (Some("running"), Some("running"), Some(2)));
     }
