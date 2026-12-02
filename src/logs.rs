@@ -28,7 +28,7 @@ use std::path::PathBuf;
 pub(crate) const LOG_FILE_PREFIX: &str = "core.log";
 
 pub(crate) fn log_dir() -> Result<PathBuf> {
-    Ok(embarch_topology::local_machine_data_dir()?.join("logs"))
+    crate::token_store::log_dir()
 }
 
 /// Picks the lexicographically largest filename among `candidates` that

@@ -240,17 +240,19 @@ fn build_runtime() -> std::io::Result<tokio::runtime::Runtime> {
 // after it (including the actual async server) runs on a runtime built
 // fresh inside the service callback, never nested inside another one.
 fn main() -> anyhow::Result<()> {
-    init_tracing();
-
     let cli = Cli::parse();
 
+    if let Command::Run { service, store, .. } = &cli.command {
+        token_store::init_store(match (service, store) {
+            (true, _) => token_store::StoreLayout::Service,
+            (false, Some(dir)) => token_store::StoreLayout::Development(dir.clone()),
+            (false, None) => token_store::StoreLayout::Legacy,
+        })?;
+    }
+    init_tracing();
+
     match cli.command {
-        Command::Run { bind, port, service, store } => {
-            token_store::init_store(match (service, store) {
-                (true, _) => token_store::StoreLayout::Service,
-                (false, Some(dir)) => token_store::StoreLayout::Development(dir),
-                (false, None) => token_store::StoreLayout::Legacy,
-            })?;
+        Command::Run { bind, port, .. } => {
             #[cfg(windows)]
             if let Some(result) = service::windows::try_dispatch(bind.clone(), port) {
                 return result;
@@ -353,15 +355,8 @@ fn main() -> anyhow::Result<()> {
 }
 
 /// Sets up `tracing` to write to both stderr (unchanged from before this
-/// decision) and a daily-rolling file under
-/// `embarch_topology::local_machine_data_dir()?.join("logs")` — `%ProgramData%\embarch\logs`
-/// / `/var/lib/embarch/logs` (decision 16),
-/// retaining the last 7 daily files. Runs once, unconditionally, at the very
-/// top of `main`, before `Cli::parse()` or dispatch on the subcommand — so
-/// both entry paths that share `build_runtime()` (a plain foreground `Run`,
-/// and `service::windows`'s SCM-dispatched callback, which is invoked from
-/// inside the same `Run` match arm below) are covered by construction, not
-/// by each having to remember to call this themselves.
+/// decision) and a daily-rolling file (decision 16), retaining the last 7
+/// daily files.
 ///
 /// Setting up the file writer is allowed to fail without taking the whole
 /// CLI down with it — e.g. an unprivileged human running `detect-dev-bench`
@@ -437,7 +432,7 @@ where
 /// retention that way, but this crate has only ever had the daily-rolling
 /// file above.
 fn build_log_file_writer() -> anyhow::Result<tracing_appender::rolling::RollingFileAppender> {
-    let log_dir = embarch_topology::local_machine_data_dir()?.join("logs");
+    let log_dir = logs::log_dir()?;
     tracing_appender::rolling::Builder::new()
         .rotation(tracing_appender::rolling::Rotation::DAILY)
         .filename_prefix(logs::LOG_FILE_PREFIX)

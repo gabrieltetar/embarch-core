@@ -38,10 +38,19 @@ impl StoreLayout {
             _ => data,
         }
     }
+
+    fn logs_in(&self, data: PathBuf) -> PathBuf {
+        match self {
+            StoreLayout::Development(dir) => dir.join(LOGS_DIR),
+            _ => data.join(LOGS_DIR),
+        }
+    }
 }
 
 /// The store's folder name under the data directory with `--service`.
 pub const STORE_DIR: &str = "store";
+
+const LOGS_DIR: &str = "logs";
 
 static LAYOUT: std::sync::OnceLock<StoreLayout> = std::sync::OnceLock::new();
 
@@ -108,6 +117,10 @@ pub fn token_dir() -> Result<PathBuf> {
 /// The root of `<id>/` run directories (`study_results/`).
 pub fn results_root() -> Result<PathBuf> {
     Ok(layout().tokens_in(embarch_topology::local_machine_data_dir()?).join("study_results"))
+}
+
+pub fn log_dir() -> Result<PathBuf> {
+    Ok(layout().logs_in(embarch_topology::local_machine_data_dir()?))
 }
 
 /// The agent's token file: `token_dir()/token`. The one file every existing
@@ -467,7 +480,10 @@ mod tests {
         assert_eq!(StoreLayout::Service.store_in(data.clone()), data.join("store"));
         assert_eq!(StoreLayout::Service.tokens_in(data.clone()), data, "the service keeps its tokens in the data dir");
         assert_eq!(dev.store_in(data.clone()), PathBuf::from("/dev-store"));
-        assert_eq!(dev.tokens_in(data), PathBuf::from("/dev-store"));
+        assert_eq!(dev.tokens_in(data.clone()), PathBuf::from("/dev-store"));
+        assert_eq!(StoreLayout::Legacy.logs_in(data.clone()), data.join("logs"));
+        assert_eq!(StoreLayout::Service.logs_in(data.clone()), data.join("logs"));
+        assert_eq!(dev.logs_in(data), PathBuf::from("/dev-store/logs"), "a --store Core logs inside its store");
 
         assert_eq!(StoreLayout::Service.mode(), "service");
         assert_eq!(dev.mode(), "development");
@@ -491,6 +507,7 @@ mod tests {
         assert_eq!(layout(), &StoreLayout::Legacy);
         assert_eq!(store_dir().unwrap(), embarch_topology::local_machine_data_dir().unwrap());
         assert_eq!(results_root().unwrap(), embarch_topology::local_machine_data_dir().unwrap().join("study_results"));
+        assert_eq!(log_dir().unwrap(), embarch_topology::local_machine_data_dir().unwrap().join("logs"));
         assert_eq!(mode(), "development");
     }
 
