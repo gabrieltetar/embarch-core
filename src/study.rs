@@ -700,6 +700,13 @@ const MAX_UNDECODABLE_FRAMES: u64 = 10;
 /// 128). Bounded because a bench that never answers must not hold the study lock.
 pub const STOP_TIMEOUT: Duration = Duration::from_secs(5);
 
+pub type CannotLogProbe = Arc<dyn Fn() -> Option<String> + Send + Sync>;
+
+fn call_log_probe(state: &AppState) -> CannotLogProbe {
+    let log = state.call_log.clone();
+    Arc::new(move || log.cannot_log())
+}
+
 /// What closed a run after Core sent `StudyStop`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum StopClose {
@@ -734,7 +741,7 @@ fn stop_reason_of(end: crate::session_run::SessionEnd) -> StopReason {
     match end {
         SessionEnd::Done(_) => StopReason::Done,
         SessionEnd::Cap => StopReason::Cap,
-        SessionEnd::Cancelled => StopReason::Cancel,
+        SessionEnd::Cancelled | SessionEnd::CallLog => StopReason::Cancel,
         // Not reachable: a watch's poll answers Done or Cap, and the others are set after the loop.
         SessionEnd::StudyDone | SessionEnd::Failed => StopReason::Cancel,
     }
@@ -745,19 +752,23 @@ fn stop_reason_of(end: crate::session_run::SessionEnd) -> StopReason {
 /// whatever Core had asked: the stop raced the end and lost harmlessly. Otherwise a cancel is a
 /// failure that says so, and a Done or the cap is a completed run (the session asked for the
 /// early end) whether or not the bench confirmed; `session.json` and the log say which.
-fn stop_outcome(reason: StopReason, close: StopClose, completed: Option<bool>, stop_timeout: Duration) -> Result<(), String> {
+fn stop_outcome(reason: StopReason, close: StopClose, completed: Option<bool>, stop_timeout: Duration, call_log_why: Option<&str>) -> Result<(), String> {
     if completed == Some(true) {
         return Ok(());
     }
+    let opening = match call_log_why {
+        Some(why) => format!("stopped because the call log cannot be written ({why}): "),
+        None => "cancelled: ".to_string(),
+    };
     match reason {
         StopReason::Cap | StopReason::Done => Ok(()),
         StopReason::Cancel => Err(match close {
-            StopClose::StudyDone => "cancelled: the bench stopped the study and answered with StudyDone".to_string(),
+            StopClose::StudyDone => format!("{opening}the bench stopped the study and answered with StudyDone"),
             StopClose::Timeout => format!(
-                "cancelled: the bench did not answer StudyStop with StudyDone within {} ms; Core closed the capture anyway and the bench may still be running its study",
+                "{opening}the bench did not answer StudyStop with StudyDone within {} ms; Core closed the capture anyway and the bench may still be running its study",
                 stop_timeout.as_millis()
             ),
-            StopClose::SendFailed => "cancelled: StudyStop could not be sent to the bench; it may still be running its study".to_string(),
+            StopClose::SendFailed => format!("{opening}StudyStop could not be sent to the bench; it may still be running its study"),
         }),
     }
 }
@@ -1458,6 +1469,7 @@ pub async fn post_study_handler(
     let tap_ports = state.tap_ports.clone();
     let study_id_for_task = study_id.clone();
     let cancel = register_device_cancel(&state, &study_id);
+    let cannot_log = call_log_probe(&state);
     let device_cancel = state.device_cancel.clone();
 
     lease_slot.study_started();
@@ -1481,6 +1493,7 @@ pub async fn post_study_handler(
                 seal,
                 None,
                 cancel,
+                cannot_log,
             )
         })
         .await;
@@ -1599,6 +1612,7 @@ async fn start_session_study(
     let prompts = state.host_prompt.clone();
     let id = study_id.clone();
     let cancel = register_device_cancel(state, &study_id);
+    let cannot_log = call_log_probe(state);
     let device_cancel = state.device_cancel.clone();
 
     lease_slot.study_started();
@@ -1610,7 +1624,7 @@ async fn start_session_study(
         let prompter = crate::session_run::SessionPrompter::new(prompts, events_tx.clone(), id.clone());
 
         let outcome = tokio::task::spawn_blocking(move || {
-            run_session_study(link, study, id, jobs, events_tx, provenance, manifest_slot, tap_ports, prompter, seal, cancel)
+            run_session_study(link, study, id, jobs, events_tx, provenance, manifest_slot, tap_ports, prompter, seal, cancel, cannot_log)
         })
         .await;
 
@@ -1647,6 +1661,7 @@ fn run_session_study(
     prompter: crate::session_run::SessionPrompter,
     seal: crate::signing::SealJob,
     cancel: Arc<AtomicBool>,
+    cannot_log: CannotLogProbe,
 ) {
     use crate::session_run::{SessionRecord, StartOutcome, START_TIMEOUT};
     let Some(spec) = study.session.clone() else {
@@ -1702,6 +1717,7 @@ fn run_session_study(
         seal,
         Some(SessionRun { prompter, spec, record, sampling_started }),
         cancel,
+        cannot_log,
     );
 }
 
@@ -1857,6 +1873,7 @@ fn run_study_to_completion(
     seal: crate::signing::SealJob,
     session: Option<SessionRun>,
     cancel: Arc<AtomicBool>,
+    cannot_log: CannotLogProbe,
 ) {
     let results_dir = match study_results_dir(&study_id) {
         Ok(dir) => dir,
@@ -1868,7 +1885,7 @@ fn run_study_to_completion(
     let sweep_root = study_results_root().ok();
     run_study_in(
         link, study, study_id, results_dir, sweep_root, jobs, events_tx, provenance, manifest_slot, tap_ports, analog_samples,
-        study_start_utc_ms, Some(seal), session, cancel, STOP_TIMEOUT,
+        study_start_utc_ms, Some(seal), session, cancel, cannot_log, STOP_TIMEOUT,
     );
 }
 
@@ -1892,6 +1909,7 @@ fn run_study_in<L: BenchLink>(
     seal: Option<crate::signing::SealJob>,
     mut session: Option<SessionRun>,
     cancel: Arc<AtomicBool>,
+    cannot_log: CannotLogProbe,
     stop_timeout: Duration,
 ) {
     if let Err(e) = std::fs::create_dir_all(&results_dir) {
@@ -2130,6 +2148,7 @@ fn run_study_in<L: BenchLink>(
     // `StudyDone`, still keeping every tap's bytes, and `stop_close` says how that wait ended.
     let mut stopping: Option<Stopping> = None;
     let mut stop_close: Option<StopClose> = None;
+    let mut call_log_why: Option<String> = None;
 
     let outcome = loop {
         // The cancel flag, a session's Done answer and its cap are looked at before every receive,
@@ -2141,6 +2160,9 @@ fn run_study_in<L: BenchLink>(
                 let now = Instant::now();
                 let wanted = if cancel.load(Ordering::SeqCst) {
                     Some(crate::session_run::SessionEnd::Cancelled)
+                } else if let Some(why) = cannot_log() {
+                    call_log_why = Some(why);
+                    Some(crate::session_run::SessionEnd::CallLog)
                 } else {
                     session.as_ref().and_then(|(watch, _)| watch.poll(now))
                 };
@@ -2157,7 +2179,7 @@ fn run_study_in<L: BenchLink>(
                         Err(e) => {
                             tracing::error!(study_id, ?reason, "failed to send StudyStop: {e:?}");
                             stop_close = Some(StopClose::SendFailed);
-                            break stop_outcome(reason, StopClose::SendFailed, None, stop_timeout);
+                            break stop_outcome(reason, StopClose::SendFailed, None, stop_timeout, call_log_why.as_deref());
                         }
                     }
                 }
@@ -2217,7 +2239,7 @@ fn run_study_in<L: BenchLink>(
                 // on its way is the study's own end, and `stop_outcome` treats both as done.
                 if let Some(s) = &stopping {
                     stop_close = Some(StopClose::StudyDone);
-                    break stop_outcome(s.reason, StopClose::StudyDone, Some(completed), stop_timeout);
+                    break stop_outcome(s.reason, StopClose::StudyDone, Some(completed), stop_timeout, call_log_why.as_deref());
                 }
                 // **`completed` is not decoration, and ignoring it reported a
                 // dead study as a successful one.** dev-bench sets it false
@@ -2477,7 +2499,7 @@ fn run_study_in<L: BenchLink>(
                     &format!("no StudyDone within {} ms of StudyStop; taps still open: {open:?}", stop_timeout.as_millis()),
                 );
                 stop_close = Some(StopClose::Timeout);
-                break stop_outcome(reason, StopClose::Timeout, None, stop_timeout);
+                break stop_outcome(reason, StopClose::Timeout, None, stop_timeout, call_log_why.as_deref());
             }
             // Only a poll slice or the session's cap ran out: the watchdog's own deadline has not.
             Ok(Received::Deadline) if Instant::now() < deadline => continue,
@@ -8376,6 +8398,16 @@ mod tests {
     /// `session_cap_ms` makes it a session study with that cap; `ready` are messages the bench
     /// has already queued, each readable after the given delay.
     fn start_run(on_stop: OnStop, session_cap_ms: Option<u32>, ready: Vec<(Duration, DevBenchMessage)>, stop_timeout: Duration) -> Rig {
+        start_run_with_probe(on_stop, session_cap_ms, ready, stop_timeout, Arc::new(|| None))
+    }
+
+    fn start_run_with_probe(
+        on_stop: OnStop,
+        session_cap_ms: Option<u32>,
+        ready: Vec<(Duration, DevBenchMessage)>,
+        stop_timeout: Duration,
+        cannot_log: CannotLogProbe,
+    ) -> Rig {
         let mut study = study_with_taps(&[60_000], &[tap(0, "mic", StreamSource::AnalogInput { sample_hz: 32_000, channel: 0 }, StreamEncoding::Raw)]);
         let spec = session_cap_ms.map(session_spec);
         study.session = spec.clone();
@@ -8420,6 +8452,7 @@ mod tests {
                     None,
                     session,
                     cancel,
+                    cannot_log,
                     stop_timeout,
                 )
             })
@@ -8497,6 +8530,38 @@ mod tests {
         assert!(elapsed >= Duration::from_millis(200), "the cap, then the bench's answer: {elapsed:?}");
         let session = session_json(&dir);
         assert_eq!((session["ended_by"].as_str(), session["stop_closed_by"].as_str()), (Some("cap"), Some("study_done")));
+    }
+
+    fn probe_cannot_log_after(delay: Duration) -> CannotLogProbe {
+        let from = Instant::now() + delay;
+        Arc::new(move || (Instant::now() >= from).then(|| "free space 10 B is below the reserved tail 4096 B".to_string()))
+    }
+
+    #[test]
+    fn a_device_study_stops_once_when_the_call_log_cannot_be_written() {
+        let rig = start_run_with_probe(OnStop::Answer { after: Duration::from_millis(20) }, Some(600_000), vec![], LONG, probe_cannot_log_after(Duration::from_millis(60)));
+        let (job, sent, _d, _e, dir) = rig.finish();
+        assert_eq!(stops(&sent), [StopReason::Cancel]);
+        assert_eq!(job.status, "failed");
+        let reason = job.reason.as_deref().unwrap();
+        assert!(reason.contains("call log cannot be written") && !reason.contains("cancelled"), "{reason}");
+        let session = session_json(&dir);
+        assert_eq!((session["ended_by"].as_str(), session["stop_closed_by"].as_str()), (Some("call_log"), Some("study_done")));
+
+        let rig = start_run_with_probe(OnStop::Answer { after: Duration::from_millis(20) }, None, vec![], LONG, probe_cannot_log_after(Duration::from_millis(60)));
+        let (job, sent, _d, _e, _dir) = rig.finish();
+        assert_eq!(stops(&sent), [StopReason::Cancel]);
+        assert!(job.reason.as_deref().unwrap().contains("call log cannot be written"), "{:?}", job.reason);
+    }
+
+    #[test]
+    fn a_person_cancel_wins_a_tie_with_a_call_log_stop() {
+        let rig = start_run_with_probe(OnStop::Answer { after: Duration::from_millis(20) }, Some(600_000), vec![], LONG, probe_cannot_log_after(Duration::ZERO));
+        rig.cancel.store(true, Ordering::SeqCst);
+        let (job, sent, _d, _e, dir) = rig.finish();
+        assert_eq!(stops(&sent), [StopReason::Cancel]);
+        assert!(job.reason.as_deref().unwrap().contains("cancelled"), "{:?}", job.reason);
+        assert_eq!(session_json(&dir)["ended_by"].as_str(), Some("cancelled"));
     }
 
     #[test]

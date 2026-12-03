@@ -142,6 +142,7 @@ pub enum SessionEnd {
     Cap,
     /// `POST /study/{id}/cancel` (decision 128).
     Cancelled,
+    CallLog,
     /// The bench said the study was done (every step reported) before either.
     StudyDone,
     /// The run failed.
@@ -154,7 +155,7 @@ impl SessionEnd {
         match self {
             SessionEnd::Done(_) => "confirmed",
             SessionEnd::Cap => "timed_out",
-            SessionEnd::Cancelled => "study_cancelled",
+            SessionEnd::Cancelled | SessionEnd::CallLog => "study_cancelled",
             SessionEnd::StudyDone => "study_ended",
             SessionEnd::Failed => "study_failed",
         }
@@ -166,6 +167,7 @@ impl SessionEnd {
             SessionEnd::Done(_) => "done",
             SessionEnd::Cap => "cap",
             SessionEnd::Cancelled => "cancelled",
+            SessionEnd::CallLog => "call_log",
             SessionEnd::StudyDone => "study_done",
             SessionEnd::Failed => "failed",
         }
