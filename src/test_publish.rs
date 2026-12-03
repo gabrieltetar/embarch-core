@@ -1278,6 +1278,53 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn a_swept_resumed_pair_is_restored_through_the_later_runs_id_and_republished_as_revision_two() {
+        let state = AppState::new("agent".to_string());
+        resumed_pair(&state);
+        assert_eq!(send(&state, "/test-runs/run-b/report-data", "").await.0, StatusCode::OK);
+        assert_eq!(send(&state, "/test-runs/run-b/publish", r#"{"files":[]}"#).await.0, StatusCode::OK);
+        let url = |n: &str| format!("/test-runs/run-b/publish/1/files/{n}");
+        let (_, env_bytes) = get(&state, &url("manifest.dsse.json")).await;
+        let first = sha256_hex(&env_bytes);
+        let st: Value = serde_json::from_slice(&crate::signing::tests::standard_dsse_check(&serde_json::from_slice::<Envelope>(&env_bytes).unwrap(), &state.sealer.key().public_key_hex()).unwrap()).unwrap();
+        let mut kept = vec![(crate::publish::MANIFEST_FILE.to_string(), env_bytes)];
+        for sub in st["subject"].as_array().unwrap() {
+            let n = sub["name"].as_str().unwrap();
+            if !PUBLISH_FILES.contains(&n) {
+                kept.push((n.to_string(), get(&state, &url(n)).await.1));
+            }
+        }
+        assert!(kept.iter().any(|(n, _)| n == "resumed/run-a/result.json"));
+        let store = state.run_log.data_dir().to_path_buf();
+        for id in ["st-run-a-t1", "st-run-b-t2", "st-run-b-t3"] {
+            std::fs::remove_dir_all(state.run_log.run_dir(id)).unwrap();
+        }
+        for id in ["run-a", "run-b"] {
+            std::fs::remove_file(crate::test_runs::result_path(&store, id)).unwrap();
+            std::fs::remove_file(crate::test_runs::record_path(&store, id)).unwrap();
+        }
+        assert_eq!(send(&state, "/test-runs/run-b/report-data", "").await.0, StatusCode::CONFLICT);
+        for (n, bytes) in &kept {
+            assert_eq!(put(&state, "run-b", n, bytes).await, StatusCode::OK, "{n}");
+        }
+        let (s, b) = send(&state, "/test-runs/run-b/report-data", "").await;
+        assert_eq!(s, StatusCode::OK, "{b}");
+        assert_eq!(b["revision"], 2);
+        assert_eq!(b["report_data"]["resumes"], "run-a");
+        let (s, b) = send(&state, "/test-runs/run-b/publish", r#"{"files":[]}"#).await;
+        assert_eq!(s, StatusCode::OK, "{b}");
+        let env: Envelope = serde_json::from_slice(&std::fs::read(publish_dir(&state, "run-b", 2).join(crate::publish::MANIFEST_FILE)).unwrap()).unwrap();
+        let st: Value = serde_json::from_slice(&crate::signing::tests::standard_dsse_check(&env, &state.sealer.key().public_key_hex()).unwrap()).unwrap();
+        assert_eq!(st["predicate"]["revision"], 2);
+        assert_eq!(st["predicate"]["supersedes"]["revision"], 1);
+        assert_eq!(st["predicate"]["supersedes"]["manifest_sha256"], first.as_str());
+        let names: Vec<&str> = st["subject"].as_array().unwrap().iter().map(|s| s["name"].as_str().unwrap()).collect();
+        for (n, _) in kept.iter().skip(1) {
+            assert!(names.contains(&n.as_str()), "{n} in {names:?}");
+        }
+    }
+
+    #[tokio::test]
     async fn a_pair_whose_earlier_runs_captures_are_gone_is_refused() {
         let state = AppState::new("agent".to_string());
         resumed_pair(&state);
