@@ -1499,7 +1499,7 @@ mod tests {
             { "list": "Steps", "step_name": "send", "detail": "ok" },
         ]}).to_string()).unwrap();
         let plain = Sealer::ephemeral();
-        let job = crate::signing::SealJob { sealer: plain.clone(), kind: "host", build: None, submitted_by: None, calls: None };
+        let job = crate::signing::SealJob { sealer: plain.clone(), kind: "host", build: None, submitted_by: None, calls: None, statement: None };
         plain.seal(&job, &dir, "st", 7).unwrap();
         let before: Value = serde_json::from_slice(&crate::signing::tests::standard_dsse_check(&serde_json::from_slice(&std::fs::read(dir.join(crate::signing::RECORD_FILE)).unwrap()).unwrap(), &plain.key().public_key_hex()).unwrap()).unwrap();
         assert!(before["predicate"].get("test").is_none());

@@ -109,6 +109,34 @@ fn now_ms() -> u64 {
     crate::study::current_utc_ms()
 }
 
+/// A run's note of the engineer's statement as it began: the seal names it, and any statement
+/// entered between this note and the seal.
+#[derive(Clone)]
+pub struct StatementNote {
+    log: RunLog,
+    start_len: u64,
+    in_force: Option<serde_json::Value>,
+}
+
+impl StatementNote {
+    /// The predicate's `observed.statement` and `observed.changed_during_run`.
+    pub fn at_seal(&self) -> (serde_json::Value, Vec<u64>) {
+        let changed = match self.log.lines() {
+            Ok(lines) => lines
+                .iter()
+                .filter(|l| l["entry"]["type"] == "statement")
+                .filter_map(|l| l["entry"]["seq"].as_u64())
+                .filter(|s| *s >= self.start_len)
+                .collect(),
+            Err(e) => {
+                tracing::error!("could not read the run log's statements at the run's end: {e:#}");
+                Vec::new()
+            }
+        };
+        (self.in_force.clone().unwrap_or(serde_json::Value::Null), changed)
+    }
+}
+
 impl RunLog {
     /// A log under `data_dir`: `run-log.jsonl`, with the runs' directories in
     /// `data_dir/study_results/<id>/`.
@@ -389,6 +417,24 @@ impl RunLog {
             }),
             None => serde_json::json!({ "stated": false }),
         })
+    }
+
+    /// The statement in force as a run begins, and the log's length then (decision 165, 202).
+    pub fn statement_note(&self) -> Option<StatementNote> {
+        let lines = match self.lines() {
+            Ok(l) => l,
+            Err(e) => {
+                tracing::error!("could not note the run log's statement at the run's start: {e:#}");
+                return None;
+            }
+        };
+        let in_force = lines.iter().rev().find(|l| l["entry"]["type"] == "statement").map(|l| {
+            serde_json::json!({
+                "seq": l["entry"]["seq"], "agent_in_container": l["entry"]["agent_in_container"],
+                "date": l["entry"]["at_utc_ms"],
+            })
+        });
+        Some(StatementNote { log: self.clone(), start_len: lines.len() as u64, in_force })
     }
 
     /// A Test run's go (decision 135): the run, its hash, the go's scope and the session whose lease it took.

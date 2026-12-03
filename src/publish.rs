@@ -761,7 +761,7 @@ mod tests {
         for i in 0..calls {
             state.call_log.record(serde_json::json!({"type": "call", "at_utc_ms": i, "method": "POST", "route": "/x"}), None).unwrap();
         }
-        let job = crate::signing::SealJob { sealer: state.sealer.clone(), kind: "device", build: None, submitted_by: Some(go), calls: before };
+        let job = crate::signing::SealJob { sealer: state.sealer.clone(), kind: "device", build: None, submitted_by: Some(go), calls: before, statement: None };
         state.sealer.seal(&job, &dir, ID, 1).unwrap();
         state.run_log.end(ID, status, None);
     }

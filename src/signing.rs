@@ -318,6 +318,8 @@ pub struct SealJob {
     pub submitted_by: Option<Scope>,
     /// The call log as the run began; `None` seals without a call-log range.
     pub calls: Option<crate::call_log::RunCalls>,
+    /// The engineer's statement as the run began (decision 165); `None` seals `null`.
+    pub statement: Option<crate::run_log::StatementNote>,
 }
 
 impl Sealer {
@@ -383,6 +385,10 @@ impl Sealer {
         if let Some(c) = call_log {
             observed["call_log"] = c;
         }
+        let (statement, changed_during_run) =
+            job.statement.as_ref().map_or((serde_json::Value::Null, Vec::new()), |n| n.at_seal());
+        observed["statement"] = statement;
+        observed["changed_during_run"] = serde_json::json!(changed_during_run);
 
         // `serde_json`'s map is ordered by key, and every number here is an
         // integer, so the serialisation is RFC 8785 canonical (decision 110).
@@ -587,7 +593,7 @@ pub(crate) mod tests {
     }
 
     fn job(sealer: &Sealer, build: Option<BuildClaims>) -> SealJob {
-        SealJob { sealer: sealer.clone(), kind: "device", build, submitted_by: None, calls: None }
+        SealJob { sealer: sealer.clone(), kind: "device", build, submitted_by: None, calls: None, statement: None }
     }
 
     /// A DSSE check written from the DSSE v1 text alone, not through this
@@ -730,6 +736,74 @@ pub(crate) mod tests {
         assert!(p["observed"].get("build").is_none(), "a claim never sits under `observed`");
         assert_eq!(p["observed"]["declarations"]["entries"][0]["scope"], "agent");
         assert_eq!(p["observed"]["provenance"]["dev_bench_version"], "1.2.3");
+    }
+
+    fn sealed_observed(job: &SealJob, sealer: &Sealer) -> serde_json::Value {
+        let dir = run_dir();
+        sealer.seal(job, dir.path(), "abc", 42).unwrap();
+        let st: serde_json::Value = serde_json::from_slice(
+            &standard_dsse_check(&read_envelope(dir.path()), &sealer.key().public_key_hex()).unwrap(),
+        )
+        .unwrap();
+        st["predicate"]["observed"].clone()
+    }
+
+    #[test]
+    fn a_statement_made_before_the_run_is_in_its_record() {
+        let log = crate::run_log::RunLog::temp();
+        log.statement(true).unwrap();
+        let entered = log.statement(false).unwrap();
+        let sealer = Sealer::ephemeral();
+        let mut j = job(&sealer, None);
+        j.statement = log.statement_note();
+        let o = sealed_observed(&j, &sealer);
+        assert_eq!(o["statement"]["seq"], entered["entry"]["seq"]);
+        assert_eq!(o["statement"]["date"], entered["entry"]["at_utc_ms"]);
+        assert_eq!(o["statement"]["agent_in_container"], false);
+        assert_eq!(o["changed_during_run"], serde_json::json!([]));
+    }
+
+    #[test]
+    fn a_statement_entered_mid_run_is_named_in_the_record() {
+        let log = crate::run_log::RunLog::temp();
+        let before = log.statement(false).unwrap();
+        let sealer = Sealer::ephemeral();
+        let mut j = job(&sealer, None);
+        j.statement = log.statement_note();
+        let mid = log.statement(true).unwrap();
+        let o = sealed_observed(&j, &sealer);
+        assert_eq!(o["statement"]["seq"], before["entry"]["seq"]);
+        assert_eq!(o["changed_during_run"], serde_json::json!([mid["entry"]["seq"]]));
+    }
+
+    #[test]
+    fn a_run_with_no_statement_seals_null() {
+        let log = crate::run_log::RunLog::temp();
+        let sealer = Sealer::ephemeral();
+        let mut j = job(&sealer, None);
+        j.statement = log.statement_note();
+        let o = sealed_observed(&j, &sealer);
+        assert!(o["statement"].is_null());
+        assert_eq!(o["changed_during_run"], serde_json::json!([]));
+    }
+
+    #[test]
+    fn a_record_sealed_without_the_statement_fields_still_verifies() {
+        let dir = run_dir();
+        let sealer = Sealer::ephemeral();
+        let old = serde_json::json!({
+            "_type": STATEMENT_TYPE, "subject": subjects_of(dir.path()).unwrap(),
+            "predicateType": PREDICATE_TYPE,
+            "predicate": { "schema": 1, "study_id": "abc", "kind": "host", "ended_utc_ms": 1,
+                "observed": { "image_status": "unverified" }, "claimed": {} },
+        });
+        let env = sealer.sign_statement(&serde_json::to_vec(&old).unwrap()).unwrap();
+        std::fs::write(dir.path().join(RECORD_FILE), env).unwrap();
+        let st: serde_json::Value = serde_json::from_slice(
+            &standard_dsse_check(&read_envelope(dir.path()), &sealer.key().public_key_hex()).unwrap(),
+        )
+        .unwrap();
+        assert!(st["predicate"]["observed"].get("statement").is_none());
     }
 
     #[test]

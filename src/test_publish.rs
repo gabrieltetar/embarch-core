@@ -624,7 +624,7 @@ mod tests {
         std::fs::write(dir.join("streams/tap.bin"), id.as_bytes()).unwrap();
         std::fs::write(dir.join("events.json"), r#"{"study_name":"fixture","steps":[{"outcome":"Pass"}],"provenance":{}}"#).unwrap();
         state.run_log.begin(id, "host", Scope::Agent);
-        let job = SealJob { sealer: state.sealer.clone(), kind: "host", build: None, submitted_by: Some(Scope::Agent), calls: None };
+        let job = SealJob { sealer: state.sealer.clone(), kind: "host", build: None, submitted_by: Some(Scope::Agent), calls: None, statement: None };
         state.sealer.seal(&job, &dir, id, 1).unwrap();
         state.run_log.end(id, "completed", None);
         sha256_of_file(&dir.join(crate::signing::RECORD_FILE)).unwrap()

@@ -1526,7 +1526,7 @@ pub async fn post_host_study_handler(
 ) -> Result<(StatusCode, Json<StudyAcceptedResponse>), (StatusCode, String)> {
     check_study(&study).map_err(|msg| (StatusCode::BAD_REQUEST, msg))?;
     let build = build.claims().map_err(|msg| (StatusCode::BAD_REQUEST, msg))?;
-    let seal = crate::signing::SealJob { sealer: state.sealer.clone(), kind: "host", build, submitted_by: None, calls: crate::call_log::RunCalls::begin(&state.call_log) };
+    let seal = crate::signing::SealJob { sealer: state.sealer.clone(), kind: "host", build, submitted_by: None, calls: crate::call_log::RunCalls::begin(&state.call_log), statement: state.run_log.statement_note() };
 
     let study_id = crate::study::generate_study_id();
     crate::study::take_study_lock(&state, &study_id)?;
@@ -1607,7 +1607,7 @@ pub(crate) fn run_study_blocking(state: &AppState, handle: &tokio::runtime::Hand
         study_id.clone(),
         StudyJob { status: "running".to_string(), current_step: None, total_steps: Some(study.steps.len() as u32), reason: None },
     );
-    let seal = crate::signing::SealJob { sealer: state.sealer.clone(), kind: "host", build: None, submitted_by: None, calls: crate::call_log::RunCalls::begin(&state.call_log) };
+    let seal = crate::signing::SealJob { sealer: state.sealer.clone(), kind: "host", build: None, submitted_by: None, calls: crate::call_log::RunCalls::begin(&state.call_log), statement: state.run_log.statement_note() };
     let mut backend = CoreBackend { state: state.clone(), handle: handle.clone(), study_id: study_id.clone(), prompts: 0, ctx, switched_on: BTreeMap::new() };
     run_job(study, &study_id, &dir, &mut backend, &cancel, &state.study_jobs, &state.study_events, taps, Some(&seal));
     let status = state.study_jobs.lock().unwrap().get(&study_id).map(|j| (j.status.clone(), j.reason.clone()));
@@ -2602,7 +2602,7 @@ mod tests {
         let jobs: JobRegistry = Default::default();
         jobs.lock().unwrap().insert("id1".into(), StudyJob { status: "running".into(), current_step: None, total_steps: Some(1), reason: None });
         let (tx, _rx) = broadcast::channel(16);
-        let seal = crate::signing::SealJob { sealer: crate::signing::Sealer::ephemeral(), kind: "host", build: None, submitted_by: None, calls: None };
+        let seal = crate::signing::SealJob { sealer: crate::signing::Sealer::ephemeral(), kind: "host", build: None, submitted_by: None, calls: None, statement: None };
         run_job(&s, "id1", dir.path(), &mut b, &AtomicBool::new(false), &jobs, &tx, None, Some(&seal));
         assert_eq!(jobs.lock().unwrap().get("id1").unwrap().status, "completed");
         let env: serde_json::Value = serde_json::from_slice(&std::fs::read(dir.path().join(crate::signing::RECORD_FILE)).unwrap()).unwrap();
@@ -3266,7 +3266,7 @@ mod tests {
         let jobs: JobRegistry = Default::default();
         jobs.lock().unwrap().insert("id1".into(), StudyJob { status: "running".into(), current_step: None, total_steps: Some(1), reason: None });
         let (tx, _rx) = broadcast::channel(16);
-        let seal = crate::signing::SealJob { sealer: crate::signing::Sealer::ephemeral(), kind: "host", build: None, submitted_by: None, calls: None };
+        let seal = crate::signing::SealJob { sealer: crate::signing::Sealer::ephemeral(), kind: "host", build: None, submitted_by: None, calls: None, statement: None };
         run_job_with_origin(s, "id1", dir.path(), b, &AtomicBool::new(false), &jobs, &tx, None, Some(&seal), origin);
         assert_eq!(jobs.lock().unwrap().get("id1").unwrap().status, "completed");
         let read = |f: &str| std::fs::read(dir.path().join(f)).ok().map(|b| serde_json::from_slice::<serde_json::Value>(&b).unwrap());
