@@ -1007,24 +1007,58 @@ async fn enforce_dev_bench_gate(
     state: &AppState,
     route: &'static str,
 ) -> Result<embarch_topology::hardware::EnrolledBoard, (StatusCode, String)> {
-    // The attach opens the dev-bench's debug probe, so it is a physical
-    // connection like any other and takes `hw_lock` (decision 14's 503 on a
-    // wait that times out). Held for the gate only and dropped on return:
-    // `run_outpost_preflight` takes the same lock later, and holding it
-    // across would deadlock it.
+    enforce_dev_bench_gate_with(
+        state,
+        route,
+        embarch_topology::hardware::dev_bench_control_port,
+        || embarch_topology::hardware::find_enrolled_by_role(embarch_topology::hardware::DEV_BENCH_ROLE),
+        || {
+            crate::probe_hold::around_role(embarch_topology::hardware::DEV_BENCH_ROLE, || {
+                embarch_topology::hardware::validate_role(embarch_topology::hardware::DEV_BENCH_ROLE)
+            })
+        },
+    )
+    .await
+}
+
+const SEGGER_USB_VID: u16 = 0x1366;
+
+fn control_link_is_native_usb(recorded: Option<&embarch_topology::hardware::UsbPortId>) -> bool {
+    recorded.is_some_and(|id| id.vid != SEGGER_USB_VID)
+}
+
+const PROBE_CARRIED_LINK_REASON: &str = "the bench's control link is its debug probe's own UART, so the probe must be attached to tell that port is the enrolled board's and to verify its identity (embarch-core decision 169); a bench whose control link is native USB does not need it";
+
+async fn enforce_dev_bench_gate_with<C, F, V>(
+    state: &AppState,
+    route: &'static str,
+    control_port: C,
+    find_enrolled: F,
+    validate: V,
+) -> Result<embarch_topology::hardware::EnrolledBoard, (StatusCode, String)>
+where
+    C: FnOnce() -> anyhow::Result<Option<embarch_topology::hardware::UsbPortId>> + Send + 'static,
+    F: FnOnce() -> anyhow::Result<Option<embarch_topology::hardware::EnrolledBoard>> + Send + 'static,
+    V: FnOnce() -> anyhow::Result<embarch_topology::hardware::EnrolledBoard> + Send + 'static,
+{
     let _hw = crate::api::acquire_hw_lock(state, route).await?;
-    // Returns the enrolled board rather than just `Ok(())` since §3 decision
-    // 35: the JTAG-verified identity it confirms is exactly what the
-    // `HelloAck` comparison needs, and re-reading it would be a second
-    // answer to a question already answered.
-    tokio::task::spawn_blocking(|| {
-        crate::probe_hold::around_role(embarch_topology::hardware::DEV_BENCH_ROLE, || {
-            embarch_topology::hardware::validate_role(embarch_topology::hardware::DEV_BENCH_ROLE)
-        })
+    let native_enrolled = tokio::task::spawn_blocking(move || -> anyhow::Result<Option<embarch_topology::hardware::EnrolledBoard>> {
+        if control_link_is_native_usb(control_port()?.as_ref()) {
+            find_enrolled()
+        } else {
+            Ok(None)
+        }
     })
     .await
     .map_err(|e| (StatusCode::BAD_GATEWAY, format!("board-identity gate task panicked: {e:?}")))?
-    .map_err(|e| (StatusCode::BAD_GATEWAY, describe_gate_error(e)))
+    .map_err(|e| (StatusCode::BAD_GATEWAY, describe_gate_error(e)))?;
+    if let Some(board) = native_enrolled {
+        return Ok(board);
+    }
+    tokio::task::spawn_blocking(validate)
+        .await
+        .map_err(|e| (StatusCode::BAD_GATEWAY, format!("board-identity gate task panicked: {e:?}")))?
+        .map_err(|e| (StatusCode::BAD_GATEWAY, format!("{} ({PROBE_CARRIED_LINK_REASON})", describe_gate_error(e))))
 }
 
 /// The same `not_attached`-versus-`mismatch` split `api.rs`'s
@@ -8169,6 +8203,82 @@ mod tests {
             .unwrap_err();
         assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE);
         assert!(msg.contains("POST /flash"), "got: {msg}");
+    }
+
+    fn gate_board() -> embarch_topology::hardware::EnrolledBoard {
+        embarch_topology::hardware::EnrolledBoard {
+            role: "dev-bench".to_string(),
+            name: "nrf52840dk".to_string(),
+            chip: "nrf52840".to_string(),
+            probe_serial: Some("683000001".to_string()),
+            hardware_id: Some("00112233aabbccdd".to_string()),
+            confirmed_at_utc_ms: Some(1),
+            link_port_serial: None,
+            link_port_interface: None,
+        }
+    }
+
+    fn port_id(vid: u16) -> embarch_topology::hardware::UsbPortId {
+        embarch_topology::hardware::UsbPortId { vid, pid: 0x0001, serial: Some("ABCD".to_string()), interface: Some(0) }
+    }
+
+    fn probe_absent() -> anyhow::Result<embarch_topology::hardware::EnrolledBoard> {
+        Err(anyhow::Error::new(embarch_topology::hardware::TopologyMismatch {
+            role: "dev-bench".to_string(),
+            probe_serial: "683000001".to_string(),
+            chip: "nrf52840".to_string(),
+            recorded_hardware_id: "00112233aabbccdd".to_string(),
+            live_hardware_id: None,
+            reason: "probe '683000001' enrolled as role 'dev-bench' is not currently attached".to_string(),
+            fix_it_url: "http://127.0.0.1:4890/#topology".to_string(),
+        }))
+    }
+
+    #[test]
+    fn only_a_recorded_non_segger_control_port_is_native_usb() {
+        assert!(control_link_is_native_usb(Some(&port_id(0xEBAC))));
+        assert!(!control_link_is_native_usb(Some(&port_id(SEGGER_USB_VID))));
+        assert!(!control_link_is_native_usb(None));
+    }
+
+    #[tokio::test]
+    async fn a_native_usb_bench_passes_the_gate_with_its_probe_absent_and_keeps_its_recorded_id() {
+        let state = AppState::new("t".to_string());
+        let board = gate_board();
+        let found = board.clone();
+        let enrolled = enforce_dev_bench_gate_with(
+            &state,
+            "POST /study identity gate",
+            || Ok(Some(port_id(0xEBAC))),
+            move || Ok(Some(found)),
+            probe_absent,
+        )
+        .await
+        .unwrap();
+        assert_eq!(enrolled.hardware_id, board.hardware_id);
+        use embarch_topology::hardware::{compare_self_reported, SelfReportedIdentity as S};
+        let recorded = enrolled.hardware_id.as_deref().unwrap();
+        assert_eq!(compare_self_reported(&enrolled.chip, recorded, "00112233aabbccdd"), S::Match);
+        assert_eq!(compare_self_reported(&enrolled.chip, recorded, "ffeeddccbbaa9988"), S::Mismatch);
+    }
+
+    #[tokio::test]
+    async fn a_probe_carried_bench_with_its_probe_absent_is_refused_with_the_reason_it_needs_it() {
+        let state = AppState::new("t".to_string());
+        for control_port in [None, Some(port_id(SEGGER_USB_VID))] {
+            let (status, msg) = enforce_dev_bench_gate_with(
+                &state,
+                "POST /study identity gate",
+                move || Ok(control_port),
+                || panic!("a probe-carried link must not take the native path"),
+                probe_absent,
+            )
+            .await
+            .unwrap_err();
+            assert_eq!(status, StatusCode::BAD_GATEWAY);
+            assert!(msg.contains("is not currently attached"), "got: {msg}");
+            assert!(msg.contains("debug probe's own UART") && msg.contains("must be attached"), "got: {msg}");
+        }
     }
 
     /// Core decision 102: a tap on a captured signal is a `409` before any lock, flash or reset.
