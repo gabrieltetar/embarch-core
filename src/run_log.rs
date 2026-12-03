@@ -103,6 +103,8 @@ pub(crate) fn sha256_hex(bytes: &[u8]) -> String {
     crate::signing::hex(&Sha256::digest(bytes))
 }
 
+pub const STATEMENT_TEXT: &str = "Every LLM agent that reaches this Core runs in an EmbArch container, with no read-write path into anything the host runs";
+
 fn now_ms() -> u64 {
     crate::study::current_utc_ms()
 }
@@ -366,6 +368,27 @@ impl RunLog {
             body["core_holds"] = h.into();
         }
         self.append(body)
+    }
+
+    /// The person's statement of where the agent runs (decision 165): the person's scope, the
+    /// SHA-256 of the exact text stated, and Core's time. Clearing is the same entry with `false`.
+    pub fn statement(&self, agent_in_container: bool) -> Result<serde_json::Value> {
+        self.append(serde_json::json!({
+            "type": "statement", "agent_in_container": agent_in_container,
+            "text_sha256": sha256_hex(STATEMENT_TEXT.as_bytes()),
+            "scope": Scope::Person.as_str(), "at_utc_ms": now_ms(),
+        }))
+    }
+
+    /// The latest statement as `{stated: true, agent_in_container, date, seq}`, or `{stated: false}`.
+    pub fn statement_view(&self) -> Result<serde_json::Value> {
+        Ok(match self.lines()?.into_iter().rev().find(|l| l["entry"]["type"] == "statement") {
+            Some(l) => serde_json::json!({
+                "stated": true, "agent_in_container": l["entry"]["agent_in_container"],
+                "date": l["entry"]["at_utc_ms"], "seq": l["entry"]["seq"],
+            }),
+            None => serde_json::json!({ "stated": false }),
+        })
     }
 
     /// A Test run's go (decision 135): the run, its hash, the go's scope and the session whose lease it took.

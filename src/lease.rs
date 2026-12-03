@@ -663,6 +663,10 @@ pub const LEASE_OPEN: &[(&str, &str)] = &[
     ("GET", "/confirmations/pending"),
     ("GET", "/confirmations/{hash}/card"),
     ("POST", "/confirmations"),
+    // The statement of where the agent runs is the run log and a nonce, never a port (decision 165).
+    ("GET", "/statement"),
+    ("GET", "/statement/card"),
+    ("PUT", "/statement"),
     // A prepared run is a file and its card a rendering; the go, which takes the lease, is a later unit (decision 134).
     ("POST", "/test-runs"),
     ("GET", "/test-runs/{run_id}"),

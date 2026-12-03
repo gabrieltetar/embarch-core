@@ -244,6 +244,8 @@ pub fn build_router(state: AppState) -> Router {
         .route("/confirmations/pending", get(confirmations::pending_handler))
         .route("/confirmations/{hash}/card", get(confirmations::card_handler))
         .route("/confirmations", post(confirmations::confirm_handler))
+        .route("/statement", get(confirmations::get_statement_handler).put(confirmations::put_statement_handler))
+        .route("/statement/card", get(confirmations::statement_card_handler))
         .route("/test-runs", post(test_runs::prepare_handler))
         .route("/test-runs/{run_id}", get(test_runs::status_handler))
         .route("/test-runs/{run_id}/card", get(test_runs::card_handler))
@@ -331,6 +333,10 @@ async fn person_middleware(
         // On every Core, not only an attested one (decision 133).
         if crate::token_store::is_confirmation_route(req.method().as_str(), path) {
             return (StatusCode::FORBIDDEN, crate::token_store::CONFIRMATION_REFUSAL).into_response();
+        }
+        // So is the statement of where the agent runs (decision 165).
+        if crate::token_store::is_statement_route(req.method().as_str(), path) {
+            return (StatusCode::FORBIDDEN, crate::token_store::STATEMENT_REFUSAL).into_response();
         }
         // So are a unit's serial and the person's name (decision 147).
         if crate::token_store::is_declaration_route(req.method().as_str(), path) {
@@ -619,6 +625,8 @@ struct StatusResponse {
     keyid: String,
     /// The id of the study running now, or `null`.
     study_in_flight: Option<String>,
+    /// The person's statement of where the agent runs, as `GET /statement` answers it (decision 165).
+    statement: serde_json::Value,
 }
 
 /// Hashes `std::env::current_exe()`'s bytes once and caches the result —
@@ -647,6 +655,11 @@ async fn status_handler(State(state): State<AppState>) -> Result<Json<StatusResp
         .await
         .map_err(internal_err)?
         .map_err(internal_err)?;
+    let log = state.run_log.clone();
+    let statement = tokio::task::spawn_blocking(move || log.statement_view())
+        .await
+        .map_err(internal_err)?
+        .map_err(internal_err)?;
 
     Ok(Json(StatusResponse {
         status: "ok",
@@ -665,6 +678,7 @@ async fn status_handler(State(state): State<AppState>) -> Result<Json<StatusResp
             .unwrap()
             .clone()
             .filter(|h| h != study::HELLO_HOLDER),
+        statement,
     }))
 }
 
@@ -3374,6 +3388,9 @@ mod tests {
         ("GET", "/confirmations/pending", "/confirmations/pending"),
         ("GET", "/confirmations/{hash}/card", "/confirmations/abc/card"),
         ("POST", "/confirmations", "/confirmations"),
+        ("GET", "/statement", "/statement"),
+        ("PUT", "/statement", "/statement"),
+        ("GET", "/statement/card", "/statement/card"),
         ("POST", "/test-runs", "/test-runs"),
         ("GET", "/test-runs/{run_id}", "/test-runs/abc"),
         ("GET", "/test-runs/{run_id}/card", "/test-runs/abc/card"),
@@ -3446,7 +3463,7 @@ mod tests {
     /// checked against the same source scan `AUTH_CASES` already relies on,
     /// catches the same drift `tasks/core/018` found without that cross-repo
     /// dependency.
-    const DOCUMENTED_ROUTE_COUNT: usize = 74;
+    const DOCUMENTED_ROUTE_COUNT: usize = 76;
 
     #[test]
     fn registered_route_count_matches_the_count_documented_in_interfaces_md() {
@@ -3860,6 +3877,7 @@ mod tests {
             mode: "development",
             keyid: "k".repeat(64),
             study_in_flight: None,
+            statement: serde_json::json!({ "stated": false }),
         })
         .unwrap();
 
@@ -3881,6 +3899,7 @@ mod tests {
                 "lease",
                 "mode",
                 "probes",
+                "statement",
                 "status",
                 "study_designer_schema_version",
                 "study_in_flight",
@@ -4334,6 +4353,7 @@ mod tests {
         ("GET", "/definitions/{hash}"),
         ("GET", "/suites"),
         ("GET", "/confirmations/pending"),
+        ("GET", "/statement"),
         ("POST", "/test-runs"),
         ("GET", "/test-runs/{run_id}"),
         ("GET", "/test-runs/{run_id}/card"),
@@ -4368,9 +4388,9 @@ mod tests {
     /// `AUTH_CASES` row is in exactly one of `PERSON_ROUTES` / `AGENT_ROUTES`.
     #[test]
     fn every_route_is_either_the_persons_or_the_agents() {
-        use crate::token_store::{CONFIRMATION_ROUTES, DECLARATION_ROUTES, GO_ROUTES, PERSON_ROUTES, QUOTA_ROUTES};
+        use crate::token_store::{CONFIRMATION_ROUTES, DECLARATION_ROUTES, GO_ROUTES, PERSON_ROUTES, QUOTA_ROUTES, STATEMENT_ROUTES};
         for (method, path, _) in AUTH_CASES {
-            let person = PERSON_ROUTES.iter().chain(CONFIRMATION_ROUTES).chain(GO_ROUTES).chain(DECLARATION_ROUTES).chain(QUOTA_ROUTES).any(|(m, p)| m == method && p == path);
+            let person = PERSON_ROUTES.iter().chain(CONFIRMATION_ROUTES).chain(GO_ROUTES).chain(DECLARATION_ROUTES).chain(QUOTA_ROUTES).chain(STATEMENT_ROUTES).any(|(m, p)| m == method && p == path);
             let agent = AGENT_ROUTES.iter().any(|(m, p)| m == method && p == path);
             assert!(
                 person ^ agent,
@@ -4379,7 +4399,7 @@ mod tests {
                  Core takes it only from the person (decision 132)"
             );
         }
-        for (method, path) in PERSON_ROUTES.iter().chain(CONFIRMATION_ROUTES).chain(GO_ROUTES).chain(DECLARATION_ROUTES).chain(QUOTA_ROUTES).chain(AGENT_ROUTES) {
+        for (method, path) in PERSON_ROUTES.iter().chain(CONFIRMATION_ROUTES).chain(GO_ROUTES).chain(DECLARATION_ROUTES).chain(QUOTA_ROUTES).chain(STATEMENT_ROUTES).chain(AGENT_ROUTES) {
             assert!(
                 AUTH_CASES.iter().any(|(m, p, _)| m == method && p == path),
                 "{method} {path} is in a scope list but is not a registered route"

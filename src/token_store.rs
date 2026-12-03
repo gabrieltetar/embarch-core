@@ -178,6 +178,18 @@ pub const CONFIRMATION_ROUTES: &[(&str, &str)] = &[
     ("POST", "/confirmations"),
 ];
 
+/// The person's statement of where the agent runs, and the card that carries its nonce: the
+/// person's act on every Core (decision 165). An agent's word that it is contained is no statement.
+pub const STATEMENT_ROUTES: &[(&str, &str)] = &[("GET", "/statement/card"), ("PUT", "/statement")];
+
+/// The `403` body of a [`STATEMENT_ROUTES`] refusal.
+pub const STATEMENT_REFUSAL: &str = "the statement of where the agent runs is the person's act on every Core: state it in embarch-ui, or with the CLI under the person's token (EMBARCH_PERSON_TOKEN); the agent's token may read GET /statement, never obtain the card's nonce or change it";
+
+/// Whether `method` on the registered path pattern `path` is in [`STATEMENT_ROUTES`].
+pub fn is_statement_route(method: &str, path: &str) -> bool {
+    STATEMENT_ROUTES.iter().any(|(m, p)| *m == method && *p == path)
+}
+
 /// The go that starts a prepared Test run: the person's act on every Core, for the same reason as
 /// a confirmation (decision 135).
 pub const GO_ROUTES: &[(&str, &str)] = &[("POST", "/test-runs/{run_id}/go")];

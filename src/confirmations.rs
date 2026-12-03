@@ -171,6 +171,57 @@ pub async fn confirm_handler(State(state): State<AppState>, scope: Scope, Json(r
     .await?
 }
 
+const STATEMENT_KEY: &str = "statement";
+
+/// The latest statement of where the agent runs, or `{stated: false}`; either token.
+// route: GET /statement
+pub async fn get_statement_handler(State(state): State<AppState>) -> Reply {
+    let log = state.run_log.clone();
+    blocking(move || log.statement_view().map(|v| (StatusCode::OK, Json(v))).map_err(internal)).await?
+}
+
+/// The current statement, the exact text the person states and a single-use nonce
+/// for this rendering; the person's token only, on every Core.
+// route: GET /statement/card
+pub async fn statement_card_handler(State(state): State<AppState>, scope: Scope) -> Reply {
+    if scope != Scope::Person {
+        return Err((StatusCode::FORBIDDEN, crate::token_store::STATEMENT_REFUSAL.into()));
+    }
+    let (defs, log) = (state.definitions.clone(), state.run_log.clone());
+    blocking(move || -> Result<_, (StatusCode, String)> {
+        let statement = log.statement_view().map_err(internal)?;
+        let now = crate::study::current_utc_ms();
+        let nonce = defs.issue_nonce(STATEMENT_KEY, now);
+        Ok((StatusCode::OK, Json(serde_json::json!({
+            "statement": statement, "text": crate::run_log::STATEMENT_TEXT,
+            "nonce": nonce, "expires_utc_ms": now + definitions::NONCE_TTL_MS,
+        }))))
+    })
+    .await?
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct StatementRequest {
+    agent_in_container: bool,
+    nonce: String,
+}
+
+/// Enters the person's statement in the run log; the nonce is spent by the attempt.
+// route: PUT /statement
+pub async fn put_statement_handler(State(state): State<AppState>, scope: Scope, Json(req): Json<StatementRequest>) -> Reply {
+    if scope != Scope::Person {
+        return Err((StatusCode::FORBIDDEN, crate::token_store::STATEMENT_REFUSAL.into()));
+    }
+    let (defs, log) = (state.definitions.clone(), state.run_log.clone());
+    blocking(move || -> Result<_, (StatusCode, String)> {
+        defs.spend_nonce(&req.nonce, STATEMENT_KEY, crate::study::current_utc_ms()).map_err(|why| (StatusCode::FORBIDDEN, why.to_string()))?;
+        let entry = log.statement(req.agent_in_container).map_err(internal)?;
+        Ok((StatusCode::CREATED, Json(entry)))
+    })
+    .await?
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -341,5 +392,39 @@ mod tests {
         assert_eq!(test["confirmation"], "confirmed_with_suite");
         let (_, pend) = call(&s, AGENT, "GET", "/confirmations/pending", None).await;
         assert!(pend["pending"].as_array().unwrap().is_empty(), "{pend}");
+    }
+
+    #[tokio::test]
+    async fn the_statement_is_the_persons_with_a_single_use_nonce_and_chains() {
+        let s = state(None);
+        let (st, v) = call(&s, AGENT, "GET", "/statement", None).await;
+        assert_eq!((st, v), (StatusCode::OK, serde_json::json!({ "stated": false })));
+        assert_eq!(call(&s, AGENT, "GET", "/statement/card", None).await.0, StatusCode::FORBIDDEN);
+        let put = |nonce: &str, b: bool| serde_json::json!({ "agent_in_container": b, "nonce": nonce });
+        assert_eq!(call(&s, AGENT, "PUT", "/statement", Some(put("x", true))).await.0, StatusCode::FORBIDDEN);
+
+        let (st, card) = call(&s, PERSON, "GET", "/statement/card", None).await;
+        assert_eq!(st, StatusCode::OK);
+        assert_eq!(card["text"], crate::run_log::STATEMENT_TEXT);
+        assert_eq!(card["statement"]["stated"], false);
+        let nonce = card["nonce"].as_str().unwrap().to_string();
+        let (st, entry) = call(&s, PERSON, "PUT", "/statement", Some(put(&nonce, true))).await;
+        assert_eq!(st, StatusCode::CREATED, "{entry}");
+        assert_eq!((entry["entry"]["type"].clone(), entry["entry"]["scope"].clone()), ("statement".into(), "person".into()));
+        assert_eq!(call(&s, PERSON, "PUT", "/statement", Some(put(&nonce, false))).await.0, StatusCode::FORBIDDEN, "a used nonce");
+        assert_eq!(s.run_log.lines().unwrap().len(), 1);
+
+        let (_, v) = call(&s, AGENT, "GET", "/statement", None).await;
+        assert_eq!((v["stated"].clone(), v["agent_in_container"].clone(), v["seq"].clone()), (true.into(), true.into(), 0.into()));
+        let (_, status) = call(&s, AGENT, "GET", "/status", None).await;
+        assert_eq!(status["statement"], v);
+
+        let (_, card) = call(&s, PERSON, "GET", "/statement/card", None).await;
+        assert_eq!(card["statement"], v);
+        let (st, _) = call(&s, PERSON, "PUT", "/statement", Some(put(card["nonce"].as_str().unwrap(), false))).await;
+        assert_eq!(st, StatusCode::CREATED);
+        let (_, v) = call(&s, AGENT, "GET", "/statement", None).await;
+        assert_eq!((v["agent_in_container"].clone(), v["seq"].clone()), (false.into(), 1.into()));
+        assert!(s.run_log.verify().unwrap().is_ok(), "the chain recomputes over statement entries");
     }
 }
