@@ -120,12 +120,12 @@ pub async fn adopt_handler(
 // ---- a run the retention sweep took (decision 120) ---------------------------
 
 /// Where a handed-back manifest waits, inside the run's directory.
-const RESTORED_DIR: &str = "restored";
+pub(crate) const RESTORED_DIR: &str = "restored";
 /// The most one handed-back file takes.
-const MAX_RESTORED_BYTES: usize = 1 << 30;
+pub(crate) const MAX_RESTORED_BYTES: usize = 1 << 30;
 
 /// The Statements of the manifests handed back for this run, by revision.
-fn staged_manifests(dir: &std::path::Path) -> Result<Vec<serde_json::Value>, Failure> {
+pub(crate) fn staged_manifests(dir: &std::path::Path) -> Result<Vec<serde_json::Value>, Failure> {
     let mut out = Vec::new();
     let Ok(rd) = std::fs::read_dir(dir.join(RESTORED_DIR)) else { return Ok(out) };
     for e in rd {
@@ -167,7 +167,7 @@ fn require_run_files(dir: &std::path::Path) -> Result<(), Failure> {
     }
 }
 
-fn refused(msg: String) -> Failure {
+pub(crate) fn refused(msg: String) -> Failure {
     (StatusCode::UNPROCESSABLE_ENTITY, msg)
 }
 

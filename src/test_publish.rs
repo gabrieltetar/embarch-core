@@ -21,7 +21,7 @@ use std::path::PathBuf;
 
 use crate::api::AppState;
 use crate::publish::{
-    attestation, call_log_claim, call_log_segment_of, check_api_names, check_files, core_run_files, internal, manifest_names, safe_name, served, sha256_hex, sign_manifest, statement_bytes,
+    refused, staged_manifests, MANIFEST_FILE, MAX_RESTORED_BYTES, RESTORED_DIR, attestation, call_log_claim, call_log_segment_of, check_api_names, check_files, core_run_files, internal, manifest_names, safe_name, served, sha256_hex, sign_manifest, statement_bytes,
     statement_of, write_file, Failure, Manifest, PublishRequest, PUBLISH_FILES, REPORT_DATA_ENVELOPE_FILE, REPORT_DATA_FILE, REPORT_DATA_PREDICATE_TYPE,
 };
 use crate::signing::sha256_of_file;
@@ -40,8 +40,12 @@ const RECORD_NAME: &str = "test-run.dsse.json";
 /// A study run's files sit under this folder of the zip, by study id.
 const STUDIES_DIR: &str = "studies";
 
+fn publish_base(state: &AppState, run_id: &str) -> PathBuf {
+    state.run_log.data_dir().join("test-runs").join(format!("{run_id}.publish"))
+}
+
 fn publish_dir(state: &AppState, run_id: &str, revision: u64) -> PathBuf {
-    state.run_log.data_dir().join("test-runs").join(format!("{run_id}.publish")).join(format!("r{revision}"))
+    publish_base(state, run_id).join(format!("r{revision}"))
 }
 
 fn is_entry(l: &Value, kind: &str, run_id: &str) -> bool {
@@ -55,6 +59,25 @@ fn revision_of(lines: &[Value], run_id: &str) -> u64 {
 
 fn digest_of(statement: &Value, name: &str) -> Option<String> {
     statement["subject"].as_array()?.iter().find(|s| s["name"] == name).and_then(|s| s["digest"]["sha256"].as_str()).map(str::to_string)
+}
+
+fn core_file_path(state: &AppState, run_id: &str, name: &str) -> Option<PathBuf> {
+    let store = state.run_log.data_dir();
+    match name {
+        RESULT_FILE => Some(crate::test_runs::result_path(store, run_id)),
+        RECORD_NAME => Some(crate::test_runs::record_path(store, run_id)),
+        n => {
+            let (id, rest) = n.strip_prefix(STUDIES_DIR)?.strip_prefix('/')?.split_once('/')?;
+            Some(state.run_log.run_dir(id).join(rest))
+        }
+    }
+}
+
+fn first_missing_restored_file(state: &AppState, run_id: &str) -> Result<Option<String>, Failure> {
+    let staged = staged_manifests(&publish_base(state, run_id))?;
+    let Some(latest) = staged.last() else { return Ok(None) };
+    let names = latest["subject"].as_array().into_iter().flatten().filter_map(|s| s["name"].as_str());
+    Ok(names.filter(|n| !PUBLISH_FILES.contains(n)).find(|n| core_file_path(state, run_id, n).is_some_and(|p| !p.is_file())).map(str::to_string))
 }
 
 /// A Test run that has ended and whose records are all still there.
@@ -74,7 +97,7 @@ fn conflict(msg: String) -> Failure {
 
 /// The run, refused `404` when Core never prepared it and `409` when it has not ended, has no
 /// signed record, or a file its record binds is gone or is not the one the chain names. A study
-/// run the retention sweep took is `409` too: handing a Test run's files back is not built.
+/// run the retention sweep took is `409` too: hand its files back with `PUT /test-runs/{run_id}/restore/{name}`.
 fn ended_run(state: &AppState, lines: &[Value], run_id: &str) -> Result<Held, Failure> {
     if !crate::test_runs::is_run_id(run_id) {
         return Err((StatusCode::NOT_FOUND, format!("Core has no prepared run {run_id}")));
@@ -87,6 +110,9 @@ fn ended_run(state: &AppState, lines: &[Value], run_id: &str) -> Result<Held, Fa
         .find(|l| is_entry(l, "test_run", run_id))
         .map(|l| l["entry"].clone())
         .ok_or_else(|| conflict(format!("run {run_id} has not ended, so there is nothing to publish")))?;
+    if let Some(name) = first_missing_restored_file(state, run_id)? {
+        return Err(conflict(format!("run {run_id} is half restored: `{name}` of the earlier manifest has not been handed back")));
+    }
     let record_path = crate::test_runs::record_path(store, run_id);
     let logged = entry["record_sha256"].as_str();
     if logged.is_none() || !record_path.is_file() {
@@ -121,7 +147,7 @@ fn ended_run(state: &AppState, lines: &[Value], run_id: &str) -> Result<Held, Fa
         if let Some(want) = s["record_sha256"].as_str() {
             let file = state.run_log.run_dir(id).join(crate::signing::RECORD_FILE);
             if !file.is_file() || sha256_of_file(&file).map_err(internal)? != want {
-                return Err(conflict(format!("study {id}'s files are gone (the retention sweep took them) or its record changed: run {run_id} cannot be published")));
+                return Err(conflict(format!("study {id}'s files are gone (the retention sweep took them) or its record changed: hand back the earlier revision's manifest, then its files, with PUT /test-runs/{run_id}/restore/{{name}}")));
             }
         }
         study_ids.push(id.to_string());
@@ -433,6 +459,61 @@ pub async fn test_report_data_handler(State(state): State<AppState>, UrlPath(run
         write_file(&dir.join(REPORT_DATA_ENVELOPE_FILE), &state.sealer.sign_statement(&statement).map_err(internal)?)?;
         write_file(&dir.join(RUN_FILE), &held.run_bytes)?;
         Ok(Json(json!({ "revision": revision, "report_data_sha256": sha, "keyid": state.sealer.key().keyid(), "report_data": data })))
+    })
+    .await
+    .map_err(internal)?
+}
+
+// route: PUT /test-runs/{run_id}/restore/{*name}
+pub async fn test_restore_handler(
+    State(state): State<AppState>,
+    UrlPath((run_id, name)): UrlPath<(String, String)>,
+    _scope: Scope,
+    request: axum::extract::Request,
+) -> Result<Json<Value>, Failure> {
+    let body = axum::body::to_bytes(request.into_body(), MAX_RESTORED_BYTES)
+        .await
+        .map_err(|_| (StatusCode::PAYLOAD_TOO_LARGE, format!("a restored file is over {MAX_RESTORED_BYTES} bytes")))?;
+    if !safe_name(&name) {
+        return Err((StatusCode::BAD_REQUEST, "name must be a relative file name of printable characters, 200 bytes at most".into()));
+    }
+    tokio::task::spawn_blocking(move || {
+        if !crate::test_runs::is_run_id(&run_id) {
+            return Err((StatusCode::NOT_FOUND, format!("Core has no prepared run {run_id}")));
+        }
+        crate::test_runs::read_record(state.run_log.data_dir(), &run_id)?;
+        let lines = state.run_log.lines().map_err(internal)?;
+        if !lines.iter().any(|l| is_entry(l, "test_run", &run_id)) {
+            return Err((StatusCode::NOT_FOUND, format!("the run log has no ended run {run_id}")));
+        }
+        let base = publish_base(&state, &run_id);
+        let sha = sha256_hex(&body);
+        let ok = || Json(json!({ "restored": name, "sha256": sha }));
+        if name == MANIFEST_FILE {
+            if !lines.iter().any(|l| is_entry(l, "published", &run_id) && l["entry"]["manifest_sha256"] == sha.as_str()) {
+                return Err(refused(format!("the run log never recorded a manifest with hash {sha} for run {run_id}")));
+            }
+            write_file(&base.join(RESTORED_DIR).join(format!("{sha}.json")), &body)?;
+            return Ok(ok());
+        }
+        if PUBLISH_FILES.contains(&name.as_str()) {
+            return Err(refused(format!("`{name}` is written by a revision, not restored")));
+        }
+        let staged = staged_manifests(&base)?;
+        if staged.is_empty() {
+            return Err(conflict("hand back the earlier revision's manifest.dsse.json first".into()));
+        }
+        let Some(want) = staged.iter().find_map(|st| digest_of(st, &name)) else {
+            return Err(refused(format!("`{name}` is not a subject of a manifest Core signed and logged for run {run_id}")));
+        };
+        if want != sha {
+            return Err(refused(format!("`{name}` does not match the digest its manifest names")));
+        }
+        if name != RUN_FILE {
+            let path = core_file_path(&state, &run_id, &name).ok_or_else(|| refused(format!("`{name}` is not a file Core keeps for run {run_id}")))?;
+            write_file(&path, &body)?;
+        }
+        Ok(ok())
     })
     .await
     .map_err(internal)?
@@ -890,5 +971,106 @@ mod tests {
         std::fs::create_dir_all(state.run_log.data_dir().join("test-runs")).unwrap();
         std::fs::write(state.run_log.data_dir().join("test-runs/run-9.json"), json!({ "run_id": "run-9", "run_hash": "x", "run": run_json() }).to_string()).unwrap();
         assert_eq!(send(&state, "/test-runs/run-9/report-data", "").await.0, StatusCode::CONFLICT);
+    }
+
+    async fn put(state: &AppState, run_id: &str, name: &str, bytes: &[u8]) -> StatusCode {
+        let req = axum::http::Request::builder()
+            .method("PUT")
+            .uri(format!("/test-runs/{run_id}/restore/{name}"))
+            .header("authorization", "Bearer agent")
+            .body(axum::body::Body::from(bytes.to_vec()))
+            .unwrap();
+        crate::api::build_router(state.clone()).oneshot(req).await.unwrap().status()
+    }
+
+    async fn published_kept_and_swept() -> (AppState, Vec<(String, Vec<u8>)>) {
+        let state = AppState::new("agent".to_string());
+        finished(&state);
+        send(&state, "/test-runs/run-1/report-data", "").await;
+        let (s, b) = send(&state, "/test-runs/run-1/publish", r#"{"files":[]}"#).await;
+        assert_eq!(s, StatusCode::OK, "{b}");
+        let url = |n: &str| format!("/test-runs/{RID}/publish/1/files/{n}");
+        let (_, env) = get(&state, &url("manifest.dsse.json")).await;
+        let st = crate::signing::tests::standard_dsse_check(&serde_json::from_slice::<Envelope>(&env).unwrap(), &state.sealer.key().public_key_hex()).unwrap();
+        let st: Value = serde_json::from_slice(&st).unwrap();
+        let mut kept = vec![(crate::publish::MANIFEST_FILE.to_string(), env)];
+        for sub in st["subject"].as_array().unwrap() {
+            let n = sub["name"].as_str().unwrap();
+            if !PUBLISH_FILES.contains(&n) {
+                kept.push((n.to_string(), get(&state, &url(n)).await.1));
+            }
+        }
+        let store = state.run_log.data_dir().to_path_buf();
+        for id in ["st1", "st2"] {
+            std::fs::remove_dir_all(state.run_log.run_dir(id)).unwrap();
+        }
+        std::fs::remove_file(crate::test_runs::result_path(&store, RID)).unwrap();
+        std::fs::remove_file(crate::test_runs::record_path(&store, RID)).unwrap();
+        (state, kept)
+    }
+
+    #[tokio::test]
+    async fn a_swept_test_run_is_restored_from_the_earlier_manifest_and_republished_as_revision_two() {
+        let (state, kept) = published_kept_and_swept().await;
+        let first = sha256_hex(&kept[0].1);
+        assert_eq!(send(&state, "/test-runs/run-1/report-data", "").await.0, StatusCode::CONFLICT);
+        for (n, bytes) in &kept {
+            assert_eq!(put(&state, RID, n, bytes).await, StatusCode::OK, "{n}");
+        }
+        let (s, b) = send(&state, "/test-runs/run-1/report-data", "").await;
+        assert_eq!(s, StatusCode::OK, "{b}");
+        assert_eq!(b["revision"], 2);
+        let (s, b) = send(&state, "/test-runs/run-1/publish", r#"{"files":[]}"#).await;
+        assert_eq!(s, StatusCode::OK, "{b}");
+        let env: Envelope = serde_json::from_slice(&std::fs::read(publish_dir(&state, RID, 2).join(crate::publish::MANIFEST_FILE)).unwrap()).unwrap();
+        let st: Value = serde_json::from_slice(&crate::signing::tests::standard_dsse_check(&env, &state.sealer.key().public_key_hex()).unwrap()).unwrap();
+        assert_eq!(st["predicate"]["revision"], 2);
+        assert_eq!(st["predicate"]["supersedes"]["revision"], 1);
+        assert_eq!(st["predicate"]["supersedes"]["manifest_sha256"], first.as_str());
+        let names: Vec<&str> = st["subject"].as_array().unwrap().iter().map(|s| s["name"].as_str().unwrap()).collect();
+        for want in ["studies/st1/events.json", "studies/st2/streams/tap.bin", "result.json", "test-run.dsse.json", "run.json"] {
+            assert!(names.contains(&want), "{want} in {names:?}");
+        }
+    }
+
+    #[tokio::test]
+    async fn a_test_run_restore_refuses_a_forged_manifest_a_stray_file_and_a_wrong_digest_and_writes_nothing() {
+        let (state, kept) = published_kept_and_swept().await;
+        let base = publish_base(&state, RID);
+        assert_eq!(put(&state, RID, "studies/st1/events.json", &kept[1].1).await, StatusCode::CONFLICT);
+        let mut forged = kept[0].1.clone();
+        let last = forged.len() - 3;
+        forged[last] ^= 1;
+        assert_eq!(put(&state, RID, crate::publish::MANIFEST_FILE, &forged).await, StatusCode::UNPROCESSABLE_ENTITY);
+        assert!(!base.join(RESTORED_DIR).exists());
+        assert_eq!(put(&state, "run-9", crate::publish::MANIFEST_FILE, &kept[0].1).await, StatusCode::NOT_FOUND);
+        assert_eq!(put(&state, RID, crate::publish::MANIFEST_FILE, &kept[0].1).await, StatusCode::OK);
+        for stray in ["studies/st1/extra.bin", "studies/st9/events.json", "extra.bin"] {
+            assert_eq!(put(&state, RID, stray, b"x").await, StatusCode::UNPROCESSABLE_ENTITY, "{stray}");
+        }
+        assert_eq!(put(&state, RID, "report-data.json", b"{}").await, StatusCode::UNPROCESSABLE_ENTITY);
+        assert_eq!(put(&state, RID, "studies/st2/streams/tap.bin", b"other bytes").await, StatusCode::UNPROCESSABLE_ENTITY);
+        assert_eq!(put(&state, RID, "result.json", b"{}").await, StatusCode::UNPROCESSABLE_ENTITY);
+        assert!(!state.run_log.run_dir("st2").exists());
+        assert!(!state.run_log.run_dir("st9").exists());
+        assert!(!crate::test_runs::result_path(state.run_log.data_dir(), RID).exists());
+        assert!(!state.run_log.run_dir("st1").join("extra.bin").exists());
+    }
+
+    #[tokio::test]
+    async fn report_data_on_a_half_restored_test_run_names_the_first_missing_file() {
+        let (state, kept) = published_kept_and_swept().await;
+        assert_eq!(put(&state, RID, crate::publish::MANIFEST_FILE, &kept[0].1).await, StatusCode::OK);
+        let first_file = &kept[1..].iter().find(|(n, _)| n != RUN_FILE).unwrap().0;
+        let (s, b) = send(&state, "/test-runs/run-1/report-data", "").await;
+        assert_eq!(s, StatusCode::CONFLICT);
+        assert!(b.as_str().unwrap().contains(first_file.as_str()), "{b}");
+        let (_, bytes) = kept.iter().find(|(n, _)| n == first_file).unwrap();
+        assert_eq!(put(&state, RID, first_file, bytes).await, StatusCode::OK);
+        let (s, b) = send(&state, "/test-runs/run-1/report-data", "").await;
+        assert_eq!(s, StatusCode::CONFLICT);
+        assert!(!b.as_str().unwrap().contains(first_file.as_str()), "{b}");
+        let (s, b) = send(&state, "/test-runs/run-1/publish", r#"{"files":[]}"#).await;
+        assert_eq!(s, StatusCode::CONFLICT, "{b}");
     }
 }
