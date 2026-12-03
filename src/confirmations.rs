@@ -5,15 +5,20 @@
 //! on every Core (`token_store::CONFIRMATION_ROUTES`).
 
 use axum::{
-    extract::{Path as UrlPath, State},
+    extract::{Path as UrlPath, Query, State},
     http::StatusCode,
     Json,
 };
 use serde::{Deserialize, Serialize};
 
 use crate::api::AppState;
-use crate::definitions::{self, DefinitionRequest, Standing};
+use crate::definitions::{self, name_of, DefinitionRequest, Standing};
 use crate::token_store::Scope;
+
+#[derive(Deserialize)]
+pub struct ListQuery {
+    kind: Option<String>,
+}
 
 type Reply = Result<(StatusCode, Json<serde_json::Value>), (StatusCode, String)>;
 
@@ -26,25 +31,13 @@ async fn blocking<T: Send + 'static>(f: impl FnOnce() -> T + Send + 'static) -> 
     tokio::task::spawn_blocking(f).await.map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))
 }
 
-/// A short name for a listing: the test id, the suite id and version, the capability or hook name.
-fn name_of(kind: &str, def: &serde_json::Value) -> String {
-    let s = |k: &str| def[k].as_str().unwrap_or("").to_string();
-    match kind {
-        "test" => s("test_id"),
-        "suite" => format!("{}@{}", s("id"), s("version")),
-        "capability" => s("name"),
-        "hook" => s("hook"),
-        _ => String::new(),
-    }
-}
-
 /// Checks, hashes and keeps a definition; `201` when new, `200` when Core already held it.
 // route: POST /definitions
-pub async fn post_definition_handler(State(state): State<AppState>, Json(req): Json<DefinitionRequest>) -> Reply {
+pub async fn post_definition_handler(State(state): State<AppState>, scope: Scope, Json(req): Json<DefinitionRequest>) -> Reply {
     let checked = definitions::check(req).map_err(|e| (StatusCode::UNPROCESSABLE_ENTITY, e.0))?;
     let (defs, log) = (state.definitions.clone(), state.run_log.clone());
     blocking(move || -> Result<_, (StatusCode, String)> {
-        let new = defs.keep(&checked).map_err(internal)?;
+        let new = defs.keep_by(&checked, Some(scope.as_str())).map_err(internal)?;
         let confirmed = log.confirmed_hashes().map_err(internal)?;
         let standing = defs.standing(checked.kind.as_str(), &checked.hash, &confirmed);
         let status = if new { StatusCode::CREATED } else { StatusCode::OK };
@@ -52,6 +45,25 @@ pub async fn post_definition_handler(State(state): State<AppState>, Json(req): J
             "hash": checked.hash, "kind": checked.kind.as_str(), "kept": new,
             "checked": checked.checked, "confirmation": standing,
         }))))
+    })
+    .await?
+}
+
+/// Every kept definition and every study kept in a run's folder, one entry per hash, oldest first.
+// route: GET /definitions
+pub async fn list_definitions_handler(State(state): State<AppState>, Query(q): Query<ListQuery>) -> Reply {
+    let kind = match q.kind.as_deref() {
+        None => None,
+        Some(k) => Some(definitions::Kind::ALL.into_iter().find(|c| c.as_str() == k).ok_or_else(|| {
+            let known: Vec<&str> = definitions::Kind::ALL.iter().map(|c| c.as_str()).collect();
+            (StatusCode::BAD_REQUEST, format!("`kind` is one of {}", known.join(", ")))
+        })?),
+    };
+    let (defs, log) = (state.definitions.clone(), state.run_log.clone());
+    blocking(move || -> Result<_, (StatusCode, String)> {
+        let runs = definitions::scan_run_studies(log.results_root(), &log.go_by_run().map_err(internal)?);
+        let listed = defs.listing(runs, kind).map_err(internal)?;
+        Ok((StatusCode::OK, Json(serde_json::json!(listed))))
     })
     .await?
 }
@@ -426,5 +438,63 @@ mod tests {
         let (_, v) = call(&s, AGENT, "GET", "/statement", None).await;
         assert_eq!((v["agent_in_container"].clone(), v["seq"].clone()), (false.into(), 1.into()));
         assert!(s.run_log.verify().unwrap().is_ok(), "the chain recomputes over statement entries");
+    }
+
+    fn host_study_json(name: &str) -> serde_json::Value {
+        serde_json::from_str(include_str!("../tests/fixtures/hil-tests/study.json")).map(|mut v: serde_json::Value| {
+            v["name"] = name.into();
+            v
+        }).unwrap()
+    }
+
+    #[tokio::test]
+    async fn a_host_study_posted_twice_is_kept_once_and_listed_once_and_a_bad_one_is_refused() {
+        let s = state(None);
+        let body = serde_json::json!({ "kind": "host_study", "definition": host_study_json("hs") });
+        let (st, a) = call(&s, AGENT, "POST", "/definitions", Some(body.clone())).await;
+        assert_eq!(st, StatusCode::CREATED, "{a}");
+        assert_eq!(call(&s, PERSON, "POST", "/definitions", Some(body)).await.0, StatusCode::OK);
+        let (st, list) = call(&s, AGENT, "GET", "/definitions", None).await;
+        assert_eq!(st, StatusCode::OK, "{list}");
+        assert_eq!(list.as_array().unwrap().len(), 1, "{list}");
+        assert_eq!((list[0]["kind"].clone(), list[0]["name"].clone(), list[0]["scope"].clone()), ("host_study".into(), "hs".into(), "agent".into()));
+        assert_eq!(list[0]["run_ids"], serde_json::json!([]));
+        let mut bad = host_study_json("hs");
+        bad["steps"] = serde_json::json!([]);
+        let (st, why) = call(&s, AGENT, "POST", "/definitions", Some(serde_json::json!({ "kind": "host_study", "definition": bad }))).await;
+        assert_eq!(st, StatusCode::UNPROCESSABLE_ENTITY);
+        assert!(why.as_str().unwrap().contains("NoSteps"), "{why}");
+    }
+
+    #[tokio::test]
+    async fn a_study_that_ran_is_listed_with_its_run_id_and_the_hash_of_its_study_json() {
+        let s = state(None);
+        let dir = s.run_log.run_dir("run-1");
+        std::fs::create_dir_all(&dir).unwrap();
+        let study = host_study_json("ran");
+        std::fs::write(dir.join(crate::host_study::STUDY_FILE), serde_json::to_vec_pretty(&study).unwrap()).unwrap();
+        let (_, list) = call(&s, AGENT, "GET", "/definitions", None).await;
+        assert_eq!(list.as_array().unwrap().len(), 1, "{list}");
+        assert_eq!(list[0]["run_ids"], serde_json::json!(["run-1"]));
+        let hs: embarch_study_designer::host_study::HostStudy = serde_json::from_value(study.clone()).unwrap();
+        assert_eq!(list[0]["hash"], embarch_study_designer::hil_test::definition_hash(&hs));
+        let (_, posted) = call(&s, AGENT, "POST", "/definitions", Some(serde_json::json!({ "kind": "host_study", "definition": study }))).await;
+        assert_eq!(posted["hash"], list[0]["hash"]);
+        let (_, again) = call(&s, AGENT, "GET", "/definitions", None).await;
+        assert_eq!(again.as_array().unwrap().len(), 1, "{again}");
+        assert_eq!(again[0]["run_ids"], serde_json::json!(["run-1"]));
+    }
+
+    #[tokio::test]
+    async fn the_list_filters_by_kind_and_refuses_an_unknown_one() {
+        let s = state(None);
+        call(&s, AGENT, "POST", "/definitions", Some(def("t"))).await;
+        call(&s, AGENT, "POST", "/definitions", Some(serde_json::json!({ "kind": "host_study", "definition": host_study_json("hs") }))).await;
+        let (_, all) = call(&s, AGENT, "GET", "/definitions", None).await;
+        assert_eq!(all.as_array().unwrap().len(), 2);
+        let (_, only) = call(&s, PERSON, "GET", "/definitions?kind=test", None).await;
+        assert_eq!(only.as_array().unwrap().len(), 1);
+        assert_eq!(only[0]["kind"], "test");
+        assert_eq!(call(&s, AGENT, "GET", "/definitions?kind=nope", None).await.0, StatusCode::BAD_REQUEST);
     }
 }

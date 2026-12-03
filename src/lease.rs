@@ -658,6 +658,7 @@ pub const LEASE_OPEN: &[(&str, &str)] = &[
     ("PUT", "/call-log/quota"),
     // Definitions, premade suites and confirmations are files and the run log (decision 133).
     ("POST", "/definitions"),
+    ("GET", "/definitions"),
     ("GET", "/definitions/{hash}"),
     ("GET", "/suites"),
     ("GET", "/confirmations/pending"),

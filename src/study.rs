@@ -204,7 +204,7 @@ pub use embarch_core_wire::StudyEvent;
 ///
 /// The per-`PostHocValidation` step-index/tap-name checks this used to run
 /// are gone with post-hoc validation itself.
-fn validate_study(study: &Study) -> Result<(), String> {
+pub(crate) fn validate_study(study: &Study) -> Result<(), String> {
     // `embarch-study-designer` decision 39/§4.8's own pre-flight rules — id-is-index,
     // no blank/duplicate/reserved name, no step range that could never open.
     // Computed by the crate, not restated here, so Core holds no second copy

@@ -16,6 +16,7 @@ use embarch_study_designer::hil_test::{
     definition_hash, derived_diff, Capability, HookMapping, Plan, SuiteBench, SuiteManifest, TestDef,
 };
 use embarch_study_designer::host_study::HostStudy;
+use embarch_study_designer::Study;
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::path::{Component, Path, PathBuf};
@@ -44,6 +45,8 @@ pub enum Kind {
     Bench,
     Capability,
     Hook,
+    Study,
+    HostStudy,
 }
 
 impl Kind {
@@ -55,8 +58,12 @@ impl Kind {
             Kind::Bench => "bench",
             Kind::Capability => "capability",
             Kind::Hook => "hook",
+            Kind::Study => "study",
+            Kind::HostStudy => "host_study",
         }
     }
+
+    pub const ALL: [Kind; 8] = [Kind::Test, Kind::Suite, Kind::Plan, Kind::Bench, Kind::Capability, Kind::Hook, Kind::Study, Kind::HostStudy];
 }
 
 /// `POST /definitions`' body. `study` and `bench` go together and, with
@@ -186,8 +193,85 @@ pub fn check(req: DefinitionRequest) -> Result<Checked, Refused> {
             let h: HookMapping = parse(definition, "hook mapping")?;
             (definition_hash(&h), serialise(&h))
         }
+        Kind::Study => {
+            let st: Study = parse(definition, "study")?;
+            crate::study::validate_study(&st).map_err(Refused)?;
+            (definition_hash(&st), serialise(&st))
+        }
+        Kind::HostStudy => {
+            let st: HostStudy = parse(definition, "host study")?;
+            st.validate().map_err(|e| Refused(format!("invalid host study: {e:?}")))?;
+            (definition_hash(&st), serialise(&st))
+        }
     };
     Ok(Checked { kind, hash, value, checked })
+}
+
+/// A short name for a listing: the test id, the suite id and version, the capability or hook name, a study's name.
+pub fn name_of(kind: &str, def: &serde_json::Value) -> String {
+    let s = |k: &str| def[k].as_str().unwrap_or("").to_string();
+    match kind {
+        "test" => s("test_id"),
+        "suite" => format!("{}@{}", s("id"), s("version")),
+        "capability" => s("name"),
+        "hook" => s("hook"),
+        "study" | "host_study" => s("name"),
+        _ => String::new(),
+    }
+}
+
+/// One line of `GET /definitions`.
+#[derive(Debug, Clone, Serialize)]
+pub struct Listed {
+    pub hash: String,
+    pub kind: String,
+    pub name: String,
+    /// The scope of the token that posted it, or that gave the go of a run that kept it.
+    pub scope: Option<String>,
+    pub time: u64,
+    pub run_ids: Vec<String>,
+}
+
+/// A study found in a run's folder as `study.json`, hashed as kept.
+#[derive(Debug, Clone)]
+pub struct RunStudy {
+    pub run_id: String,
+    pub hash: String,
+    pub kind: Kind,
+    pub name: String,
+    pub scope: Option<String>,
+    pub time: u64,
+}
+
+fn modified_ms(p: &Path) -> u64 {
+    std::fs::metadata(p)
+        .and_then(|m| m.modified())
+        .ok()
+        .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+        .map(|d| d.as_millis() as u64)
+        .unwrap_or(0)
+}
+
+/// The studies kept as `<root>/<run id>/study.json`. A file that is neither a
+/// dev-bench study nor a host study is skipped. `go_by` maps a run id to the
+/// scope that gave its go.
+pub fn scan_run_studies(root: &Path, go_by: &HashMap<String, String>) -> Vec<RunStudy> {
+    let Ok(rd) = std::fs::read_dir(root) else { return Vec::new() };
+    let mut out = Vec::new();
+    for e in rd.filter_map(|e| e.ok()) {
+        let Some(run_id) = e.file_name().to_str().map(str::to_string) else { continue };
+        let path = e.path().join(crate::host_study::STUDY_FILE);
+        let Ok(bytes) = std::fs::read(&path) else { continue };
+        let (kind, hash, name) = if let Ok(s) = serde_json::from_slice::<Study>(&bytes) {
+            (Kind::Study, definition_hash(&s), s.name.to_string())
+        } else if let Ok(s) = serde_json::from_slice::<HostStudy>(&bytes) {
+            (Kind::HostStudy, definition_hash(&s), s.name.clone())
+        } else {
+            continue;
+        };
+        out.push(RunStudy { scope: go_by.get(&run_id).cloned(), time: modified_ms(&path), run_id, hash, kind, name });
+    }
+    out
 }
 
 /// Whether `s` is a SHA-256 as the crate spells it: 64 lowercase hex.
@@ -290,7 +374,7 @@ fn read_test(dir: &Path, file: &str) -> Result<TestDef, String> {
 pub enum Standing {
     /// Identical to a test of a suite version Core holds: needs none.
     Premade,
-    /// A bench or a plan: confirmed by the go, not here.
+    /// A bench, a plan or a study: confirmed by the go, not here.
     NotRequired,
     /// A suite version Core holds.
     Held,
@@ -325,14 +409,20 @@ impl Definitions {
 
     /// Keeps a checked definition; `true` when it was new. The file is the
     /// `{kind, definition}` envelope, written whole and renamed into place.
+    #[cfg(test)]
     pub fn keep(&self, c: &Checked) -> Result<bool> {
+        self.keep_by(c, None)
+    }
+
+    /// As [`keep`](Self::keep), the envelope also naming the scope of the token that posted it.
+    pub fn keep_by(&self, c: &Checked, scope: Option<&str>) -> Result<bool> {
         let path = self.path(&c.hash);
         if path.is_file() {
             return Ok(false);
         }
         std::fs::create_dir_all(&self.dir).context("failed to create the definitions folder")?;
         let tmp = self.dir.join(format!("{}.tmp", c.hash));
-        let body = serde_json::to_vec(&serde_json::json!({ "kind": c.kind.as_str(), "definition": c.value }))?;
+        let body = serde_json::to_vec(&serde_json::json!({ "kind": c.kind.as_str(), "definition": c.value, "scope": scope }))?;
         std::fs::write(&tmp, body)?;
         std::fs::rename(&tmp, &path)?;
         Ok(true)
@@ -365,6 +455,44 @@ impl Definitions {
         Ok(out)
     }
 
+    /// Every kept definition and every study kept in a run's folder, one entry per hash, by time.
+    /// A study posted and then run is one entry carrying each `run_id`.
+    pub fn listing(&self, runs: Vec<RunStudy>, kind: Option<Kind>) -> Result<Vec<Listed>> {
+        let mut by_hash: BTreeMap<String, Listed> = BTreeMap::new();
+        let Ok(rd) = std::fs::read_dir(&self.dir) else { return self.merge_runs(by_hash, runs, kind) };
+        for e in rd {
+            let p = e?.path();
+            let Some(hash) = p.file_stem().and_then(|s| s.to_str()).filter(|s| is_hash(s) && p.extension().is_some_and(|x| x == "json")) else { continue };
+            let Some(v) = self.get(hash)? else { continue };
+            let kind_s = v["kind"].as_str().unwrap_or("").to_string();
+            by_hash.insert(
+                hash.to_string(),
+                Listed {
+                    hash: hash.to_string(),
+                    name: name_of(&kind_s, &v["definition"]),
+                    kind: kind_s,
+                    scope: v["scope"].as_str().map(str::to_string),
+                    time: modified_ms(&p),
+                    run_ids: Vec::new(),
+                },
+            );
+        }
+        self.merge_runs(by_hash, runs, kind)
+    }
+
+    fn merge_runs(&self, mut by_hash: BTreeMap<String, Listed>, runs: Vec<RunStudy>, kind: Option<Kind>) -> Result<Vec<Listed>> {
+        for r in runs {
+            let at = by_hash.entry(r.hash.clone()).or_insert_with(|| Listed { hash: r.hash.clone(), kind: r.kind.as_str().to_string(), name: r.name.clone(), scope: r.scope.clone(), time: r.time, run_ids: Vec::new() });
+            at.run_ids.push(r.run_id);
+        }
+        let mut out: Vec<Listed> = by_hash.into_values().filter(|l| kind.is_none_or(|k| l.kind == k.as_str())).collect();
+        for l in &mut out {
+            l.run_ids.sort();
+        }
+        out.sort_by(|a, b| (a.time, &a.hash).cmp(&(b.time, &b.hash)));
+        Ok(out)
+    }
+
     /// The suites in the checkout, read now (a contributor's edit is seen at once), and what could not be read.
     pub fn suites(&self) -> (Vec<SuiteEntry>, Vec<String>) {
         match &self.suites_dir {
@@ -378,7 +506,7 @@ impl Definitions {
     pub fn standing(&self, kind: &str, hash: &str, confirmed: &HashSet<String>) -> Standing {
         let (suites, _) = self.suites();
         match kind {
-            "bench" | "plan" => Standing::NotRequired,
+            "bench" | "plan" | "study" | "host_study" => Standing::NotRequired,
             "test" if suites.iter().any(|s| s.tests.iter().any(|t| t.sha256 == hash)) => Standing::Premade,
             "suite" if suites.iter().any(|s| s.manifest_sha256 == hash) => Standing::Held,
             _ if confirmed.contains(hash) => Standing::Confirmed,

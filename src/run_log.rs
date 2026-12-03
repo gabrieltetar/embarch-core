@@ -179,6 +179,20 @@ impl RunLog {
         &self.data_dir
     }
 
+    pub(crate) fn results_root(&self) -> &Path {
+        &self.results_root
+    }
+
+    /// Each run's id and the scope that gave its go, from the log's `run` entries.
+    pub(crate) fn go_by_run(&self) -> Result<std::collections::HashMap<String, String>> {
+        Ok(self
+            .lines()?
+            .iter()
+            .filter(|l| l["entry"]["type"] == "run")
+            .filter_map(|l| Some((l["entry"]["study_id"].as_str()?.to_string(), l["entry"]["go_by"].as_str()?.to_string())))
+            .collect())
+    }
+
     pub(crate) fn run_dir(&self, study_id: &str) -> PathBuf {
         self.results_root.join(study_id)
     }

@@ -238,7 +238,7 @@ pub fn build_router(state: AppState) -> Router {
         .route("/study/{study_id}/line-counts", get(host_study::line_counts_handler).post(host_study::line_counts_rerender_handler))
         .route("/call-log", get(call_log::call_log_handler))
         .route("/call-log/quota", put(call_log::put_quota_handler))
-        .route("/definitions", post(confirmations::post_definition_handler))
+        .route("/definitions", post(confirmations::post_definition_handler).get(confirmations::list_definitions_handler))
         .route("/definitions/{hash}", get(confirmations::get_definition_handler))
         .route("/suites", get(confirmations::suites_handler))
         .route("/confirmations/pending", get(confirmations::pending_handler))
@@ -3383,6 +3383,7 @@ mod tests {
         ("GET", "/call-log", "/call-log"),
         ("PUT", "/call-log/quota", "/call-log/quota"),
         ("POST", "/definitions", "/definitions"),
+        ("GET", "/definitions", "/definitions"),
         ("GET", "/definitions/{hash}", "/definitions/abc"),
         ("GET", "/suites", "/suites"),
         ("GET", "/confirmations/pending", "/confirmations/pending"),
@@ -4350,6 +4351,7 @@ mod tests {
         ("POST", "/study/{study_id}/line-counts"),
         ("GET", "/call-log"),
         ("POST", "/definitions"),
+        ("GET", "/definitions"),
         ("GET", "/definitions/{hash}"),
         ("GET", "/suites"),
         ("GET", "/confirmations/pending"),
