@@ -207,7 +207,6 @@ pub fn check(req: DefinitionRequest) -> Result<Checked, Refused> {
     Ok(Checked { kind, hash, value, checked })
 }
 
-/// A short name for a listing: the test id, the suite id and version, the capability or hook name, a study's name.
 pub fn name_of(kind: &str, def: &serde_json::Value) -> String {
     let s = |k: &str| def[k].as_str().unwrap_or("").to_string();
     match kind {
@@ -220,19 +219,16 @@ pub fn name_of(kind: &str, def: &serde_json::Value) -> String {
     }
 }
 
-/// One line of `GET /definitions`.
 #[derive(Debug, Clone, Serialize)]
 pub struct Listed {
     pub hash: String,
     pub kind: String,
     pub name: String,
-    /// The scope of the token that posted it, or that gave the go of a run that kept it.
     pub scope: Option<String>,
     pub time: u64,
     pub run_ids: Vec<String>,
 }
 
-/// A study found in a run's folder as `study.json`, hashed as kept.
 #[derive(Debug, Clone)]
 pub struct RunStudy {
     pub run_id: String,
@@ -252,9 +248,6 @@ fn modified_ms(p: &Path) -> u64 {
         .unwrap_or(0)
 }
 
-/// The studies kept as `<root>/<run id>/study.json`. A file that is neither a
-/// dev-bench study nor a host study is skipped. `go_by` maps a run id to the
-/// scope that gave its go.
 pub fn scan_run_studies(root: &Path, go_by: &HashMap<String, String>) -> Vec<RunStudy> {
     let Ok(rd) = std::fs::read_dir(root) else { return Vec::new() };
     let mut out = Vec::new();
@@ -374,7 +367,6 @@ fn read_test(dir: &Path, file: &str) -> Result<TestDef, String> {
 pub enum Standing {
     /// Identical to a test of a suite version Core holds: needs none.
     Premade,
-    /// A bench, a plan or a study: confirmed by the go, not here.
     NotRequired,
     /// A suite version Core holds.
     Held,
@@ -414,7 +406,6 @@ impl Definitions {
         self.keep_by(c, None)
     }
 
-    /// As [`keep`](Self::keep), the envelope also naming the scope of the token that posted it.
     pub fn keep_by(&self, c: &Checked, scope: Option<&str>) -> Result<bool> {
         let path = self.path(&c.hash);
         if path.is_file() {
@@ -455,8 +446,6 @@ impl Definitions {
         Ok(out)
     }
 
-    /// Every kept definition and every study kept in a run's folder, one entry per hash, by time.
-    /// A study posted and then run is one entry carrying each `run_id`.
     pub fn listing(&self, runs: Vec<RunStudy>, kind: Option<Kind>) -> Result<Vec<Listed>> {
         let mut by_hash: BTreeMap<String, Listed> = BTreeMap::new();
         let Ok(rd) = std::fs::read_dir(&self.dir) else { return self.merge_runs(by_hash, runs, kind) };

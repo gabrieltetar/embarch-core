@@ -49,7 +49,6 @@ pub async fn post_definition_handler(State(state): State<AppState>, scope: Scope
     .await?
 }
 
-/// Every kept definition and every study kept in a run's folder, one entry per hash, oldest first.
 // route: GET /definitions
 pub async fn list_definitions_handler(State(state): State<AppState>, Query(q): Query<ListQuery>) -> Reply {
     let kind = match q.kind.as_deref() {

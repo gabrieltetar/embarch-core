@@ -183,7 +183,6 @@ impl RunLog {
         &self.results_root
     }
 
-    /// Each run's id and the scope that gave its go, from the log's `run` entries.
     pub(crate) fn go_by_run(&self) -> Result<std::collections::HashMap<String, String>> {
         Ok(self
             .lines()?
