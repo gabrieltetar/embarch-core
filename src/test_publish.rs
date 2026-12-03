@@ -503,7 +503,7 @@ fn test_report_data(state: &AppState, lines: &[Value], held: &Held, earlier: &[L
         "go_by": go_by,
         "published_by": publisher.as_str(),
         "statement": FIXED_STATEMENT,
-        "attestation": attestation(person_acted, &predicate["observed"]),
+        "attestation": attestation(person_acted, &predicate["observed"], lines),
         "summary": summary,
         "requirements": requirements,
         "tests": tests,

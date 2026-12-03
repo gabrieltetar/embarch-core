@@ -304,12 +304,37 @@ fn count_outcomes(events: &serde_json::Value) -> serde_json::Value {
     serde_json::json!({ "total": pass + fail + timed_out + other, "pass": pass, "fail": fail, "timed_out": timed_out, "other": other })
 }
 
-/// What Core can say of who acted, as one label of the closed list in
-/// `notes/hil/06`, and which Core said it: `core_mode` and `release` are copied from the signed
-/// record's `observed` (decision 119). A record with no `release` key predates the field and
-/// keeps the milestone 1 shape. A person's act is never "protected": no attested phase yet.
-pub(crate) fn attestation(person_acted: bool, observed: &serde_json::Value) -> serde_json::Value {
-    let label = if person_acted { "person's acts not protected" } else { "agent-scoped only" };
+pub(crate) const LABEL_AGENT_ONLY: &str = "agent-scoped only";
+pub(crate) const LABEL_NOT_PROTECTED: &str = "person's acts not protected";
+pub(crate) const LABEL_CONTAINER_STATEMENT: &str = "person-scoped token, agent in a container (the engineer's statement)";
+
+fn statement_claim(statement: &serde_json::Value) -> serde_json::Value {
+    if statement.is_null() {
+        return serde_json::Value::Null;
+    }
+    serde_json::json!({ "agent_in_container": statement["agent_in_container"], "date": statement["date"] })
+}
+
+fn unprotected_reason(observed: &serde_json::Value, lines: &[serde_json::Value]) -> Option<&'static str> {
+    let statement = &observed["statement"];
+    if observed["mode"].as_str() != Some("service") {
+        return Some("a development Core: its key is readable by the agent, so a person's token proves nothing the agent could not have taken");
+    }
+    if statement.is_null() || statement["agent_in_container"] != true {
+        return Some("the engineer has not stated that the agent runs in a container");
+    }
+    if observed["changed_during_run"].as_array().is_none_or(|c| !c.is_empty()) {
+        return Some("the engineer's container statement changed during the run");
+    }
+    let latest = lines.iter().rev().find(|l| l["entry"]["type"] == "statement").map(|l| &l["entry"]["seq"]);
+    if latest != Some(&statement["seq"]) {
+        return Some("the engineer's container statement changed before the publish");
+    }
+    None
+}
+
+pub(crate) fn attestation(person_acted: bool, observed: &serde_json::Value, lines: &[serde_json::Value]) -> serde_json::Value {
+    let label = if person_acted { LABEL_NOT_PROTECTED } else { LABEL_AGENT_ONLY };
     let Some(release) = observed.get("release") else {
         return serde_json::json!({
             "label": label, "core_attested": false,
@@ -325,7 +350,17 @@ pub(crate) fn attestation(person_acted: bool, observed: &serde_json::Value) -> s
         (Some("service"), _) => "signed by a service Core whose installed-release record does not list its binary; attested only where `verify` matches the fingerprint the engineer gave".to_string(),
         _ => "unattested: signed by a development Core, whose key is readable by the agent, so a person's token proves nothing the agent could not have taken".to_string(),
     };
-    serde_json::json!({ "label": label, "core_mode": observed["mode"], "release": release, "reason": reason })
+    let mut out = serde_json::json!({ "label": label, "core_mode": observed["mode"], "release": release, "reason": reason });
+    if let Some(statement) = observed.get("statement") {
+        out["statement"] = statement_claim(statement);
+        if person_acted {
+            match unprotected_reason(observed, lines) {
+                None => out["label"] = LABEL_CONTAINER_STATEMENT.into(),
+                Some(why) => out["reason"] = why.into(),
+            }
+        }
+    }
+    out
 }
 
 /// `report-data.json` for the next revision of a study, from what Core holds.
@@ -369,7 +404,7 @@ fn report_data(
         "run_status": if run["clean"] == true { "completed" } else { "step_failed" },
         "steps": counts,
         "subject": { "study_name": events["study_name"], "provenance": events["provenance"] },
-        "attestation": attestation(person_acted, &statement["predicate"]["observed"]),
+        "attestation": attestation(person_acted, &statement["predicate"]["observed"], lines),
         "go_by": go_by,
         "published_by": publisher.as_str(),
         "adopted": adopted,
@@ -989,19 +1024,78 @@ mod tests {
     #[test]
     fn the_attestation_copies_the_records_mode_and_release_and_says_why() {
         let rel = serde_json::json!({ "suite_version": "1.2.3", "manifest_sha256": "ab" });
-        let svc = attestation(false, &serde_json::json!({ "mode": "service", "release": rel }));
+        let svc = attestation(false, &serde_json::json!({ "mode": "service", "release": rel }), &[]);
         assert_eq!(svc["core_mode"], "service");
         assert_eq!(svc["release"], rel);
         assert!(svc.get("core_attested").is_none());
         assert!(svc["reason"].as_str().unwrap().contains("service Core installed from release 1.2.3"));
-        let dev = attestation(true, &serde_json::json!({ "mode": "development", "release": null }));
+        let dev = attestation(true, &serde_json::json!({ "mode": "development", "release": null }), &[]);
         assert_eq!(dev["label"], "person's acts not protected");
         assert_eq!(dev["core_mode"], "development");
         assert!(dev["release"].is_null());
         assert!(dev["reason"].as_str().unwrap().starts_with("unattested"));
-        let old = attestation(false, &serde_json::json!({ "mode": "service" }));
+        let old = attestation(false, &serde_json::json!({ "mode": "service" }), &[]);
         assert_eq!(old["core_attested"], false);
         assert!(old.get("core_mode").is_none());
+    }
+
+    fn statement_line(seq: u64, container: bool) -> serde_json::Value {
+        serde_json::json!({ "entry": { "type": "statement", "seq": seq, "agent_in_container": container } })
+    }
+
+    fn container_observed(mode: &str, in_container: bool, changed: serde_json::Value) -> serde_json::Value {
+        serde_json::json!({
+            "mode": mode, "release": { "suite_version": "1.2.3", "manifest_sha256": "ab" },
+            "statement": { "seq": 3, "agent_in_container": in_container, "date": 99 },
+            "changed_during_run": changed,
+        })
+    }
+
+    #[test]
+    fn a_container_statement_in_force_protects_the_persons_acts_and_is_copied_without_its_seq() {
+        let lines = [statement_line(1, false), statement_line(3, true), serde_json::json!({ "entry": { "type": "run" } })];
+        let a = attestation(true, &container_observed("service", true, serde_json::json!([])), &lines);
+        assert_eq!(a["label"], "person-scoped token, agent in a container (the engineer's statement)");
+        assert_eq!(a["statement"], serde_json::json!({ "agent_in_container": true, "date": 99 }));
+        let none = attestation(false, &container_observed("service", true, serde_json::json!([])), &lines);
+        assert_eq!(none["label"], "agent-scoped only");
+        assert_eq!(none["statement"]["agent_in_container"], true);
+    }
+
+    #[test]
+    fn a_persons_act_is_not_protected_and_the_reason_names_the_first_condition_that_failed() {
+        let lines = [statement_line(3, true)];
+        let dev = attestation(true, &container_observed("development", false, serde_json::json!([{ "seq": 4 }])), &lines);
+        assert_eq!(dev["label"], "person's acts not protected");
+        assert!(dev["reason"].as_str().unwrap().starts_with("a development Core"));
+        let none = attestation(true, &container_observed("service", false, serde_json::json!([{ "seq": 4 }])), &lines);
+        assert_eq!(none["label"], "person's acts not protected");
+        assert!(none["reason"].as_str().unwrap().contains("not stated"));
+        let mut cleared = container_observed("service", true, serde_json::json!([]));
+        cleared["statement"] = serde_json::Value::Null;
+        let cleared = attestation(true, &cleared, &lines);
+        assert!(cleared["reason"].as_str().unwrap().contains("not stated"));
+        assert!(cleared["statement"].is_null());
+        let during = attestation(true, &container_observed("service", true, serde_json::json!([{ "seq": 4 }])), &lines);
+        assert_eq!(during["label"], "person's acts not protected");
+        assert!(during["reason"].as_str().unwrap().contains("during the run"));
+        let before = attestation(true, &container_observed("service", true, serde_json::json!([])), &[statement_line(3, true), statement_line(5, false)]);
+        assert_eq!(before["label"], "person's acts not protected");
+        assert!(before["reason"].as_str().unwrap().contains("before the publish"));
+    }
+
+    #[test]
+    fn a_record_with_no_statement_key_gets_no_statement_and_no_container_label() {
+        let rel = serde_json::json!({ "suite_version": "1.2.3", "manifest_sha256": "ab" });
+        let a = attestation(true, &serde_json::json!({ "mode": "service", "release": rel }), &[statement_line(3, true)]);
+        assert_eq!(a["label"], "person's acts not protected");
+        assert!(a.get("statement").is_none());
+        let none = attestation(false, &serde_json::json!({ "mode": "service", "release": rel }), &[]);
+        assert_eq!(none["label"], "agent-scoped only");
+        assert!(none.get("statement").is_none());
+        let old = attestation(true, &serde_json::json!({ "mode": "service", "statement": null }), &[]);
+        assert_eq!(old["core_attested"], false);
+        assert!(old.get("statement").is_none());
     }
 
     #[tokio::test]
