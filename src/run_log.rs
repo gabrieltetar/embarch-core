@@ -528,6 +528,25 @@ impl RunLog {
         self.append_locked(body).map_err(internal)
     }
 
+    pub(crate) fn append_with_companions<F>(&self, build: F) -> Result<serde_json::Value, (StatusCode, String)>
+    where
+        F: FnOnce(&[serde_json::Value], Option<&str>) -> Result<(serde_json::Value, Vec<serde_json::Value>), (StatusCode, String)>,
+    {
+        let internal = |e: anyhow::Error| (StatusCode::INTERNAL_SERVER_ERROR, format!("{e:#}"));
+        let _w = self.write.lock().unwrap();
+        let (head, _) = self
+            .verify()
+            .map_err(internal)?
+            .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, format!("the run log is broken at line {}: {}", e.line, e.reason)))?;
+        let lines = self.lines().map_err(internal)?;
+        let (body, companions) = build(&lines, head.as_deref())?;
+        let first = self.append_locked(body).map_err(internal)?;
+        for c in companions {
+            self.append_locked(c).map_err(internal)?;
+        }
+        Ok(first)
+    }
+
     /// Deletes a run's capture files and records that, with the scope of the
     /// token that did it. A run that did not end clean, or that a publish
     /// rests on, is the person's to discard; the agent's token is refused and

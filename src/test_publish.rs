@@ -39,6 +39,15 @@ const RESULT_FILE: &str = "result.json";
 const RECORD_NAME: &str = "test-run.dsse.json";
 /// A study run's files sit under this folder of the zip, by study id.
 const STUDIES_DIR: &str = "studies";
+const RESUMED_DIR: &str = "resumed";
+
+fn resumed_name(name: &str) -> Option<(&str, &str)> {
+    name.strip_prefix(RESUMED_DIR)?.strip_prefix('/')?.split_once('/')
+}
+
+fn resumed_subject(id: &str, file: &str) -> String {
+    format!("{RESUMED_DIR}/{id}/{file}")
+}
 
 fn publish_base(state: &AppState, run_id: &str) -> PathBuf {
     state.run_log.data_dir().join("test-runs").join(format!("{run_id}.publish"))
@@ -67,6 +76,13 @@ fn core_file_path(state: &AppState, run_id: &str, name: &str) -> Option<PathBuf>
         RESULT_FILE => Some(crate::test_runs::result_path(store, run_id)),
         RECORD_NAME => Some(crate::test_runs::record_path(store, run_id)),
         n => {
+            if let Some((id, file)) = resumed_name(n) {
+                return match file {
+                    RESULT_FILE => Some(crate::test_runs::result_path(store, id)),
+                    RECORD_NAME => Some(crate::test_runs::record_path(store, id)),
+                    _ => None,
+                };
+            }
             let (id, rest) = n.strip_prefix(STUDIES_DIR)?.strip_prefix('/')?.split_once('/')?;
             Some(state.run_log.run_dir(id).join(rest))
         }
@@ -93,6 +109,46 @@ struct Held {
 
 fn conflict(msg: String) -> Failure {
     (StatusCode::CONFLICT, msg)
+}
+
+struct Link {
+    run_id: String,
+    held: Held,
+    run: RunJson,
+}
+
+const MAX_RESUME_CHAIN: usize = 64;
+
+fn earlier_runs(state: &AppState, lines: &[Value], held: &Held) -> Result<Vec<Link>, Failure> {
+    let mut chain: Vec<Link> = Vec::new();
+    let mut next = held.statement["predicate"]["resumes"].as_str().map(str::to_string);
+    while let Some(id) = next {
+        if chain.len() >= MAX_RESUME_CHAIN || chain.iter().any(|l| l.run_id == id) {
+            return Err(internal(format!("the runs {id} resumes do not end")));
+        }
+        let earlier = ended_run(state, lines, &id)?;
+        let status = earlier.statement["predicate"]["status"].as_str().unwrap_or("");
+        if status != "interrupted" {
+            return Err(conflict(format!("run {id} was resumed but ended {status}, not interrupted, so its pair cannot be published")));
+        }
+        let prepared = crate::test_runs::read_record(state.run_log.data_dir(), &id)?;
+        let run: RunJson = serde_json::from_value(prepared["run"].clone()).map_err(internal)?;
+        next = earlier.statement["predicate"]["resumes"].as_str().map(str::to_string);
+        chain.push(Link { run_id: id, held: earlier, run });
+    }
+    chain.reverse();
+    Ok(chain)
+}
+
+fn pair_study_ids(held: &Held, earlier: &[Link]) -> Vec<String> {
+    earlier.iter().flat_map(|l| l.held.study_ids.iter()).chain(held.study_ids.iter()).cloned().collect()
+}
+
+fn write_earlier_run_files(rdir: &std::path::Path, earlier: &[Link]) -> Result<(), Failure> {
+    for l in earlier {
+        write_file(&rdir.join(RESUMED_DIR).join(&l.run_id).join(RUN_FILE), &l.held.run_bytes)?;
+    }
+    Ok(())
 }
 
 /// The run, refused `404` when Core never prepared it and `409` when it has not ended, has no
@@ -303,22 +359,34 @@ fn limits_of(t: &embarch_study_designer::hil_expand::RunTest) -> Value {
     )
 }
 
-fn test_report_data(state: &AppState, lines: &[Value], held: &Held, run_id: &str, publisher: Scope) -> Result<(Value, u64), Failure> {
+fn test_report_data(state: &AppState, lines: &[Value], held: &Held, earlier: &[Link], run_id: &str, publisher: Scope) -> Result<(Value, u64), Failure> {
     let prepared = crate::test_runs::read_record(state.run_log.data_dir(), run_id)?;
     let run: RunJson = serde_json::from_value(prepared["run"].clone()).map_err(internal)?;
     let predicate = &held.statement["predicate"];
     let unit_key = predicate["unit_key"].as_str();
-    let results = held.result.as_ref().and_then(|r| r["results"].as_array());
+
+    let mut judging: Vec<(&Value, &str, &Held, &RunJson)> = Vec::new();
+    let sources = earlier.iter().map(|l| (l.run_id.as_str(), &l.held, &l.run)).chain(std::iter::once((run_id, held, &run)));
+    for (source_id, source, source_run) in sources {
+        for t in source.statement["predicate"]["tests"].as_array().into_iter().flatten() {
+            let entry = (t, source_id, source, source_run);
+            match judging.iter().position(|j| j.0["test_id"] == t["test_id"]) {
+                Some(at) => judging[at] = entry,
+                None => judging.push(entry),
+            }
+        }
+    }
 
     let mut rows: Vec<TestRow> = Vec::new();
     let mut tests = Vec::new();
-    for t in predicate["tests"].as_array().into_iter().flatten() {
+    for (t, judged_by, source, source_run) in judging {
         let id = t["test_id"].as_str().unwrap_or("");
+        let results = source.result.as_ref().and_then(|r| r["results"].as_array());
         let result = results.and_then(|rs| rs.iter().find(|r| r["test_id"] == id));
         let judged = judged_of(result);
         let reached = judged.is_some();
-        let run_test = run.tests.iter().find(|r| r.test_id == id && Some(r.definition_hash.as_str()) == t["definition_hash"].as_str());
-        tests.push(json!({
+        let run_test = source_run.tests.iter().find(|r| r.test_id == id && Some(r.definition_hash.as_str()) == t["definition_hash"].as_str());
+        let mut test_data = json!({
             "test_id": id, "bench": t["bench"], "definition_hash": t["definition_hash"], "requirements": t["requirements"],
             "verdict": t["verdict"], "reason": t["reason"], "qualifiers": result.map_or(json!([]), |r| r["qualifiers"].clone()),
             "counts": result.map_or(Value::Null, |r| r["counts"].clone()), "runs": result.map_or(json!([]), |r| r["runs"].clone()),
@@ -326,7 +394,11 @@ fn test_report_data(state: &AppState, lines: &[Value], held: &Held, run_id: &str
             "decision_rule": run_test.map_or(Value::Null, |r| json!({ "kind": r.decision_rule.kind, "w_multiple": r.decision_rule.w_multiple })),
             "limits": run_test.map_or(Value::Null, limits_of),
             "study_ids": t["study_records"].as_array().into_iter().flatten().map(|s| s["study_id"].clone()).collect::<Vec<_>>(),
-        }));
+        });
+        if !earlier.is_empty() {
+            test_data["judged_by_run"] = json!(judged_by);
+        }
+        tests.push(test_data);
         rows.push(TestRow {
             test_id: id.to_string(),
             definition_hash: t["definition_hash"].as_str().unwrap_or("").to_string(),
@@ -435,8 +507,11 @@ fn test_report_data(state: &AppState, lines: &[Value], held: &Held, run_id: &str
         "rules": rules.behaviours().iter().map(|(n, b)| json!({ "name": n, "behaviour": b })).collect::<Vec<_>>(),
         "core": { "version": env!("CARGO_PKG_VERSION"), "keyid": state.sealer.key().keyid() },
         "record_sha256": held.entry["record_sha256"],
-        "study_ids": held.study_ids,
+        "study_ids": pair_study_ids(held, earlier),
     });
+    if !earlier.is_empty() {
+        data["resumed_runs"] = earlier.iter().map(|l| json!({ "run_id": l.run_id, "record_sha256": l.held.entry["record_sha256"] })).collect();
+    }
     if let Some(claim) = call_log_claim(&predicate["observed"]) {
         data["call_log"] = claim;
     }
@@ -450,7 +525,8 @@ pub async fn test_report_data_handler(State(state): State<AppState>, UrlPath(run
     tokio::task::spawn_blocking(move || {
         let lines = state.run_log.lines().map_err(internal)?;
         let held = ended_run(&state, &lines, &run_id)?;
-        let (data, revision) = test_report_data(&state, &lines, &held, &run_id, scope)?;
+        let earlier = earlier_runs(&state, &lines, &held)?;
+        let (data, revision) = test_report_data(&state, &lines, &held, &earlier, &run_id, scope)?;
         let bytes = serde_json::to_vec(&data).map_err(internal)?;
         let sha = sha256_hex(&bytes);
         let statement = statement_bytes(vec![json!({ "name": REPORT_DATA_FILE, "digest": { "sha256": sha } })], REPORT_DATA_PREDICATE_TYPE, data.clone())?;
@@ -458,6 +534,7 @@ pub async fn test_report_data_handler(State(state): State<AppState>, UrlPath(run
         write_file(&dir.join(REPORT_DATA_FILE), &bytes)?;
         write_file(&dir.join(REPORT_DATA_ENVELOPE_FILE), &state.sealer.sign_statement(&statement).map_err(internal)?)?;
         write_file(&dir.join(RUN_FILE), &held.run_bytes)?;
+        write_earlier_run_files(&dir, &earlier)?;
         Ok(Json(json!({ "revision": revision, "report_data_sha256": sha, "keyid": state.sealer.key().keyid(), "report_data": data })))
     })
     .await
@@ -509,7 +586,7 @@ pub async fn test_restore_handler(
         if want != sha {
             return Err(refused(format!("`{name}` does not match the digest its manifest names")));
         }
-        if name != RUN_FILE {
+        if name != RUN_FILE && resumed_name(&name).is_none_or(|(_, file)| file != RUN_FILE) {
             let path = core_file_path(&state, &run_id, &name).ok_or_else(|| refused(format!("`{name}` is not a file Core keeps for run {run_id}")))?;
             write_file(&path, &body)?;
         }
@@ -546,6 +623,11 @@ pub async fn test_file_handler(
                 RUN_FILE => rdir.join(RUN_FILE),
                 RESULT_FILE => crate::test_runs::result_path(store, &run_id),
                 RECORD_NAME => crate::test_runs::record_path(store, &run_id),
+                n if resumed_name(n).is_some_and(|(_, file)| file == RUN_FILE) => rdir.join(n),
+                n if resumed_name(n).is_some() => match core_file_path(&state, &run_id, n) {
+                    Some(p) => p,
+                    None => return Ok(None),
+                },
                 n => match n.strip_prefix(STUDIES_DIR).and_then(|r| r.strip_prefix('/')).and_then(|r| r.split_once('/')) {
                     Some((id, rest)) => state.run_log.run_dir(id).join(rest),
                     None => return Ok(None),
@@ -562,9 +644,14 @@ pub async fn test_file_handler(
                         return Ok(None);
                     }
                     let held = ended_run(&state, &lines, &run_id)?;
-                    let own = match name.strip_prefix(STUDIES_DIR).and_then(|r| r.strip_prefix('/')).and_then(|r| r.split_once('/')) {
-                        Some((id, rest)) => held.study_ids.iter().any(|s| s == id) && core_run_files(&state.run_log.run_dir(id))?.iter().any(|f| f == rest),
-                        None => name != RESULT_FILE || held.result_path.is_some(),
+                    let earlier = earlier_runs(&state, &lines, &held)?;
+                    let own = if let Some((id, file)) = resumed_name(&name) {
+                        earlier.iter().any(|l| l.run_id == id && [RUN_FILE, RECORD_NAME].contains(&file) || l.run_id == id && file == RESULT_FILE && l.held.result_path.is_some())
+                    } else {
+                        match name.strip_prefix(STUDIES_DIR).and_then(|r| r.strip_prefix('/')).and_then(|r| r.split_once('/')) {
+                            Some((id, rest)) => pair_study_ids(&held, &earlier).iter().any(|s| s == id) && core_run_files(&state.run_log.run_dir(id))?.iter().any(|f| f == rest),
+                            None => name != RESULT_FILE || held.result_path.is_some(),
+                        }
                     };
                     Ok(own.then_some(path))
                 }
@@ -593,7 +680,8 @@ pub async fn test_publish_handler(
 fn publish_run(state: &AppState, run_id: &str, scope: Scope, req: PublishRequest) -> Result<Json<Value>, Failure> {
     let first = state.run_log.lines().map_err(internal)?;
     let held = ended_run(state, &first, run_id)?;
-    let (data, revision) = test_report_data(state, &first, &held, run_id, scope)?;
+    let earlier = earlier_runs(state, &first, &held)?;
+    let (data, revision) = test_report_data(state, &first, &held, &earlier, run_id, scope)?;
     let rdir = publish_dir(state, run_id, revision);
     let on_disk = std::fs::read(rdir.join(REPORT_DATA_FILE))
         .map_err(|_| conflict("ask for report-data first: POST /test-runs/{id}/report-data, then build the zip's files from it".to_string()))?;
@@ -606,7 +694,7 @@ fn publish_run(state: &AppState, run_id: &str, scope: Scope, req: PublishRequest
 
     // Hash the files before taking the log lock; they do not move.
     let mut subjects: Vec<(String, String)> = Vec::new();
-    for id in &held.study_ids {
+    for id in &pair_study_ids(&held, &earlier) {
         let dir = state.run_log.run_dir(id);
         for name in core_run_files(&dir)? {
             subjects.push((format!("{STUDIES_DIR}/{id}/{name}"), sha256_of_file(&dir.join(&name)).map_err(internal)?));
@@ -618,6 +706,14 @@ fn publish_run(state: &AppState, run_id: &str, scope: Scope, req: PublishRequest
         subjects.push((RESULT_FILE.to_string(), sha256_of_file(p).map_err(internal)?));
     }
     subjects.push((RECORD_NAME.to_string(), sha256_of_file(&held.record_path).map_err(internal)?));
+    write_earlier_run_files(&rdir, &earlier)?;
+    for l in &earlier {
+        subjects.push((resumed_subject(&l.run_id, RUN_FILE), sha256_hex(&l.held.run_bytes)));
+        if let Some(p) = &l.held.result_path {
+            subjects.push((resumed_subject(&l.run_id, RESULT_FILE), sha256_of_file(p).map_err(internal)?));
+        }
+        subjects.push((resumed_subject(&l.run_id, RECORD_NAME), sha256_of_file(&l.held.record_path).map_err(internal)?));
+    }
     for name in [REPORT_DATA_FILE, REPORT_DATA_ENVELOPE_FILE] {
         subjects.push((name.to_string(), sha256_of_file(&rdir.join(name)).map_err(internal)?));
     }
@@ -626,7 +722,7 @@ fn publish_run(state: &AppState, run_id: &str, scope: Scope, req: PublishRequest
     let report_data_sha256 = sha256_hex(&bytes);
     let record_sha256 = data["record_sha256"].clone();
 
-    let entry = state.run_log.append_with(|lines, head| {
+    let entry = state.run_log.append_with_companions(|lines, head| {
         // Everything has to have held between the check above and now.
         if !lines.iter().any(|l| is_entry(l, "test_run", run_id)) {
             return Err(conflict(format!("run {run_id} is not in the run log")));
@@ -642,7 +738,17 @@ fn publish_run(state: &AppState, run_id: &str, scope: Scope, req: PublishRequest
             id_key: "run_id", id: run_id, revision, rdir: &rdir, subjects: &subjects, call_segment: call_segment.as_deref(),
             files: &req.files, scope, record_sha256: &record_sha256, report_data_sha256: &report_data_sha256,
         };
-        sign_manifest(state, &m, lines, head, supersedes)
+        let entry = sign_manifest(state, &m, lines, head, supersedes)?;
+        let companions = earlier
+            .iter()
+            .map(|l| {
+                let mut companion = entry.clone();
+                companion["run_id"] = json!(l.run_id);
+                companion["pair_run_id"] = json!(run_id);
+                companion
+            })
+            .collect();
+        Ok((entry, companions))
     })?;
     Ok(Json(json!({ "revision": revision, "entry": entry, "keyid": state.sealer.key().keyid() })))
 }
@@ -1071,6 +1177,115 @@ mod tests {
         assert_eq!(s, StatusCode::CONFLICT);
         assert!(!b.as_str().unwrap().contains(first_file.as_str()), "{b}");
         let (s, b) = send(&state, "/test-runs/run-1/publish", r#"{"files":[]}"#).await;
+        assert_eq!(s, StatusCode::CONFLICT, "{b}");
+    }
+
+    fn seal_pair_run(state: &AppState, id: &str, status: &str, resumes: Option<&str>, kept: &[&str], judged: &[(&str, &str)]) -> Vec<String> {
+        let store = state.run_log.data_dir().to_path_buf();
+        std::fs::create_dir_all(store.join("test-runs")).unwrap();
+        let mut run = run_json();
+        run.run_id = id.to_string();
+        run.resumes = resumes.map(str::to_string);
+        run.tests.retain(|t| !kept.contains(&t.test_id.as_str()));
+        let selection = json!({ "entries": [
+            { "test_id": "t1", "status": "selected" }, { "test_id": "t2", "status": "selected" }, { "test_id": "t3", "status": "selected" },
+        ] });
+        std::fs::write(store.join(format!("test-runs/{id}.json")), json!({ "run_id": id, "run_hash": run.hash(), "run": run, "selection": selection }).to_string()).unwrap();
+        let (mut results, mut tests, mut studies) = (Vec::new(), Vec::new(), Vec::new());
+        for t in &run.tests {
+            let verdict = judged.iter().find(|(j, _)| *j == t.test_id).map(|(_, v)| *v);
+            let mut study_records = Vec::new();
+            if let Some(v) = verdict {
+                let sid = format!("st-{id}-{}", t.test_id);
+                let h = seal_study(state, &sid);
+                study_records.push(json!({ "study_id": sid, "record_sha256": h }));
+                studies.push(json!({ "study_id": sid, "record_sha256": h }));
+                results.push(json!({ "test_id": t.test_id, "bench": "A", "verdict": v, "reason": null, "qualifiers": [], "counts": null, "runs": [], "study_ids": [sid], "note": null }));
+            }
+            tests.push(json!({
+                "test_id": t.test_id, "bench": "A", "definition_hash": t.definition_hash, "requirements": t.requirements,
+                "verdict": verdict.unwrap_or("skipped"), "reason": if verdict.is_some() { Value::Null } else { json!("interrupted") },
+                "note": null, "dut_image": "holds", "study_records": study_records,
+            }));
+        }
+        std::fs::write(crate::test_runs::result_path(&store, id), json!({ "run_id": id, "status": status, "results": results }).to_string()).unwrap();
+        let mut predicate = json!({
+            "schema": 1, "run_id": id, "status": status, "reason": null, "ended_utc_ms": 1, "unit_key": UNIT, "selection": selection, "tests": tests,
+            "observed": { "core": { "version": "x" }, "call_log": null },
+        });
+        if let Some(r) = resumes {
+            predicate["resumes"] = json!(r);
+        }
+        let subjects = vec![("run.json".to_string(), run.hash()), ("result.json".to_string(), sha256_of_file(&crate::test_runs::result_path(&store, id)).unwrap())];
+        let record = crate::test_runs::record_path(&store, id);
+        state.sealer.seal_test_run(&record, &subjects, predicate).unwrap();
+        state.run_log.test_run_started(id, &run.hash(), Scope::Person, "s").unwrap();
+        state.run_log.test_run_entry(id, status, Some(&sha256_of_file(&record).unwrap()), &studies).unwrap();
+        studies.iter().map(|s| s["study_id"].as_str().unwrap().to_string()).collect()
+    }
+
+    fn resumed_pair(state: &AppState) {
+        seal_pair_run(state, "run-a", "interrupted", None, &[], &[("t1", "pass")]);
+        seal_pair_run(state, "run-b", "completed", Some("run-a"), &["t1"], &[("t2", "fail"), ("t3", "pass")]);
+    }
+
+    #[tokio::test]
+    async fn a_resumed_pair_publishes_as_one_zip_and_releases_both_runs() {
+        let state = AppState::new("agent".to_string());
+        resumed_pair(&state);
+        let log = state.run_log.clone();
+        assert_eq!(log.unpublished_ids().unwrap().len(), 3);
+        let (s, b) = send(&state, "/test-runs/run-b/report-data", "").await;
+        assert_eq!(s, StatusCode::OK, "{b}");
+        let d = &b["report_data"];
+        let judged: Vec<(&str, &str, &str)> =
+            d["tests"].as_array().unwrap().iter().map(|t| (t["test_id"].as_str().unwrap(), t["verdict"].as_str().unwrap(), t["judged_by_run"].as_str().unwrap())).collect();
+        assert_eq!(judged, vec![("t1", "pass", "run-a"), ("t2", "fail", "run-b"), ("t3", "pass", "run-b")]);
+        assert_eq!(d["resumes"], "run-a");
+        assert_eq!(d["resumed_runs"][0]["run_id"], "run-a");
+        assert_eq!(d["coverage"]["tests_in_run"], 3);
+        assert_eq!(d["study_ids"], json!(["st-run-a-t1", "st-run-b-t2", "st-run-b-t3"]));
+        let (s, b) = send(&state, "/test-runs/run-b/publish", r#"{"files":[]}"#).await;
+        assert_eq!(s, StatusCode::OK, "{b}");
+        let env: Envelope = serde_json::from_slice(&std::fs::read(publish_dir(&state, "run-b", 1).join(crate::publish::MANIFEST_FILE)).unwrap()).unwrap();
+        let st: Value = serde_json::from_slice(&crate::signing::tests::standard_dsse_check(&env, &state.sealer.key().public_key_hex()).expect("verifies")).unwrap();
+        let names: Vec<&str> = st["subject"].as_array().unwrap().iter().map(|s| s["name"].as_str().unwrap()).collect();
+        for want in [
+            "test-run.dsse.json", "result.json", "run.json", "resumed/run-a/test-run.dsse.json", "resumed/run-a/result.json", "resumed/run-a/run.json",
+            "studies/st-run-a-t1/events.json", "studies/st-run-b-t2/events.json", "studies/st-run-b-t3/events.json",
+        ] {
+            assert!(names.contains(&want), "{want} in {names:?}");
+        }
+        let published: Vec<Value> = log.lines().unwrap().into_iter().map(|l| l["entry"].clone()).filter(|e| e["type"] == "published").collect();
+        let ids: Vec<&str> = published.iter().map(|e| e["run_id"].as_str().unwrap()).collect();
+        assert_eq!(ids, vec!["run-b", "run-a"]);
+        assert_eq!(published[0]["manifest_sha256"], published[1]["manifest_sha256"]);
+        assert!(log.unpublished_ids().unwrap().is_empty());
+        assert!(log.verify().unwrap().is_ok());
+        let (s, bytes) = get(&state, "/test-runs/run-b/publish/1/files/resumed/run-a/result.json").await;
+        assert_eq!(s, StatusCode::OK);
+        let digest = st["subject"].as_array().unwrap().iter().find(|s| s["name"] == "resumed/run-a/result.json").unwrap()["digest"]["sha256"].as_str().unwrap().to_string();
+        assert_eq!(sha256_hex(&bytes), digest);
+        let (s, _) = get(&state, "/test-runs/run-b/publish/1/files/resumed/run-z/result.json").await;
+        assert_eq!(s, StatusCode::NOT_FOUND);
+    }
+
+    #[tokio::test]
+    async fn a_pair_whose_earlier_runs_captures_are_gone_is_refused() {
+        let state = AppState::new("agent".to_string());
+        resumed_pair(&state);
+        std::fs::remove_file(state.run_log.run_dir("st-run-a-t1").join(crate::signing::RECORD_FILE)).unwrap();
+        let (s, b) = send(&state, "/test-runs/run-b/report-data", "").await;
+        assert_eq!(s, StatusCode::CONFLICT, "{b}");
+        assert!(b.as_str().unwrap().contains("st-run-a-t1"), "{b}");
+    }
+
+    #[tokio::test]
+    async fn a_pair_whose_earlier_run_did_not_end_interrupted_is_refused() {
+        let state = AppState::new("agent".to_string());
+        seal_pair_run(&state, "run-a", "completed", None, &[], &[("t1", "pass")]);
+        seal_pair_run(&state, "run-b", "completed", Some("run-a"), &["t1"], &[("t2", "fail"), ("t3", "pass")]);
+        let (s, b) = send(&state, "/test-runs/run-b/report-data", "").await;
         assert_eq!(s, StatusCode::CONFLICT, "{b}");
     }
 }
