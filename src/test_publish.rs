@@ -66,6 +66,10 @@ fn revision_of(lines: &[Value], run_id: &str) -> u64 {
     lines.iter().filter(|l| is_entry(l, "published", run_id)).count() as u64 + 1
 }
 
+fn pair_publisher(lines: &[Value], run_id: &str) -> Option<String> {
+    lines.iter().rev().find(|l| is_entry(l, "published", run_id) && l["entry"]["pair_run_id"].is_string()).and_then(|l| l["entry"]["pair_run_id"].as_str()).map(str::to_string)
+}
+
 fn digest_of(statement: &Value, name: &str) -> Option<String> {
     statement["subject"].as_array()?.iter().find(|s| s["name"] == name).and_then(|s| s["digest"]["sha256"].as_str()).map(str::to_string)
 }
@@ -360,6 +364,9 @@ fn limits_of(t: &embarch_study_designer::hil_expand::RunTest) -> Value {
 }
 
 fn test_report_data(state: &AppState, lines: &[Value], held: &Held, earlier: &[Link], run_id: &str, publisher: Scope) -> Result<(Value, u64), Failure> {
+    if let Some(later) = pair_publisher(lines, run_id) {
+        return Err(conflict(format!("run {run_id} was published as the earlier run of the resumed pair published under {later}; publish {later} again instead")));
+    }
     let prepared = crate::test_runs::read_record(state.run_log.data_dir(), run_id)?;
     let run: RunJson = serde_json::from_value(prepared["run"].clone()).map_err(internal)?;
     let predicate = &held.statement["predicate"];
@@ -1287,5 +1294,27 @@ mod tests {
         seal_pair_run(&state, "run-b", "completed", Some("run-a"), &["t1"], &[("t2", "fail"), ("t3", "pass")]);
         let (s, b) = send(&state, "/test-runs/run-b/report-data", "").await;
         assert_eq!(s, StatusCode::CONFLICT, "{b}");
+    }
+
+    #[tokio::test]
+    async fn the_earlier_run_of_a_published_pair_cannot_be_published_alone() {
+        let state = AppState::new("agent".to_string());
+        resumed_pair(&state);
+        let (s, b) = send(&state, "/test-runs/run-b/report-data", "").await;
+        assert_eq!(s, StatusCode::OK, "{b}");
+        let (s, b) = send(&state, "/test-runs/run-b/publish", r#"{"files":[]}"#).await;
+        assert_eq!(s, StatusCode::OK, "{b}");
+        let before = state.run_log.lines().unwrap().len();
+        let (s, b) = send(&state, "/test-runs/run-a/report-data", "").await;
+        assert_eq!(s, StatusCode::CONFLICT, "{b}");
+        assert!(b.as_str().unwrap().contains("run-b"), "{b}");
+        let (s, b) = send(&state, "/test-runs/run-a/publish", r#"{"files":[]}"#).await;
+        assert_eq!(s, StatusCode::CONFLICT, "{b}");
+        assert!(b.as_str().unwrap().contains("run-b"), "{b}");
+        assert_eq!(state.run_log.lines().unwrap().len(), before);
+        assert!(!publish_dir(&state, "run-a", 2).exists());
+        let (s, b) = send(&state, "/test-runs/run-b/report-data", "").await;
+        assert_eq!(s, StatusCode::OK, "{b}");
+        assert_eq!(b["revision"], 2);
     }
 }
