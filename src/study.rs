@@ -4796,9 +4796,11 @@ pub async fn studies_handler(
     // std mutex across a blocking read would be the one way to make a
     // listing cost a study.
     let jobs = state.study_jobs.lock().unwrap();
-    let studies = disk
+    let on_disk: std::collections::HashSet<String> = disk.iter().map(|(id, _)| id.clone()).collect();
+    let live_without_results = live_without_results_rows(&jobs, &on_disk);
+    let studies = live_without_results
         .into_iter()
-        .map(|(study_id, d)| {
+        .chain(disk.into_iter().map(|(study_id, d)| {
             let job = jobs.get(&study_id);
             StudySummaryResponse {
                 status: match job {
@@ -4813,10 +4815,29 @@ pub async fn studies_handler(
                 taps: d.taps,
                 note: d.note,
             }
-        })
+        }))
         .collect();
 
     Ok(Json(StudiesResponse { studies, keep }))
+}
+
+fn live_without_results_rows(jobs: &HashMap<String, StudyJob>, on_disk: &std::collections::HashSet<String>) -> Vec<StudySummaryResponse> {
+    let mut rows: Vec<StudySummaryResponse> = jobs
+        .iter()
+        .filter(|(id, job)| !on_disk.contains(*id) && matches!(job.status.as_str(), "pending" | "running"))
+        .map(|(id, job)| StudySummaryResponse {
+            study_id: id.clone(),
+            study_name: None,
+            status: job.status.clone(),
+            started_utc_ms: None,
+            ended_utc_ms: None,
+            steps: None,
+            taps: None,
+            note: Some("this study has no results directory yet: a session study waits at its Start prompt before it writes one".to_string()),
+        })
+        .collect();
+    rows.sort_by(|a, b| a.study_id.cmp(&b.study_id));
+    rows
 }
 
 /// [`studies_handler`]'s blocking half: enumerate, fingerprint, and parse
@@ -6656,6 +6677,23 @@ mod tests {
         assert_eq!(tally, StudyStepTally { total: 2, passed: 1, failed: 1, ..Default::default() });
         assert_eq!(s.started_utc_ms, Some(10));
         assert_eq!(s.ended_utc_ms, Some(45));
+    }
+
+    #[test]
+    fn a_session_study_waiting_at_start_is_listed_as_running_before_it_has_a_results_directory() {
+        let mut jobs: HashMap<String, StudyJob> = HashMap::new();
+        let job = |status: &str| StudyJob { status: status.to_string(), current_step: None, total_steps: Some(3), reason: None };
+        jobs.insert("waiting".to_string(), job("running"));
+        jobs.insert("on-disk".to_string(), job("running"));
+        jobs.insert("done".to_string(), job("completed"));
+        jobs.insert("broken".to_string(), job("failed"));
+        let on_disk: std::collections::HashSet<String> = ["on-disk".to_string()].into_iter().collect();
+
+        let rows = live_without_results_rows(&jobs, &on_disk);
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0].study_id, "waiting");
+        assert_eq!(rows[0].status, "running");
+        assert!(rows[0].steps.is_none() && rows[0].note.is_some());
     }
 
     #[test]
