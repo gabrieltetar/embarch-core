@@ -97,7 +97,7 @@ fn conflict(msg: String) -> Failure {
 
 /// The run, refused `404` when Core never prepared it and `409` when it has not ended, has no
 /// signed record, or a file its record binds is gone or is not the one the chain names. A study
-/// run the retention sweep took is `409` too: hand its files back with `PUT /test-runs/{run_id}/restore/{name}`.
+/// run the retention sweep took is `409` too.
 fn ended_run(state: &AppState, lines: &[Value], run_id: &str) -> Result<Held, Failure> {
     if !crate::test_runs::is_run_id(run_id) {
         return Err((StatusCode::NOT_FOUND, format!("Core has no prepared run {run_id}")));
