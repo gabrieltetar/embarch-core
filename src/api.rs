@@ -1730,6 +1730,10 @@ struct SetDevBenchLinkRequest {
     control_port: Option<ControlPortRequest>,
     #[serde(default)]
     clear_control_port: bool,
+    #[serde(default)]
+    clear_serial: bool,
+    #[serde(default)]
+    clear_interface: bool,
 }
 
 #[derive(Deserialize)]
@@ -1740,6 +1744,26 @@ struct ControlPortRequest {
     serial: Option<String>,
     #[serde(default)]
     interface: Option<u8>,
+}
+
+#[derive(Debug, PartialEq, Eq)]
+enum LinkFactChange<T> {
+    Leave,
+    Set(T),
+    Clear,
+}
+
+fn link_fact_change<T>(
+    fact: &str,
+    value: Option<T>,
+    clear: bool,
+) -> Result<LinkFactChange<T>, String> {
+    match (value, clear) {
+        (Some(_), true) => Err(format!("'{fact}' and 'clear_{fact}' contradict each other")),
+        (Some(v), false) => Ok(LinkFactChange::Set(v)),
+        (None, true) => Ok(LinkFactChange::Clear),
+        (None, false) => Ok(LinkFactChange::Leave),
+    }
 }
 
 /// What a `POST /dev-bench/link` asks of the recorded control port.
@@ -1774,25 +1798,44 @@ async fn set_dev_bench_link_handler(
     Json(req): Json<SetDevBenchLinkRequest>,
 ) -> Result<StatusCode, (StatusCode, String)> {
     let _guard = acquire_hw_lock(&state, "POST /dev-bench/link").await?;
-    let SetDevBenchLinkRequest { serial, interface, control_port, clear_control_port } = req;
+    let SetDevBenchLinkRequest {
+        serial,
+        interface,
+        control_port,
+        clear_control_port,
+        clear_serial,
+        clear_interface,
+    } = req;
+    let serial_change = link_fact_change("serial", serial, clear_serial).map_err(|e| (StatusCode::BAD_REQUEST, e))?;
+    let interface_change =
+        link_fact_change("interface", interface, clear_interface).map_err(|e| (StatusCode::BAD_REQUEST, e))?;
     let control_change =
         control_port_change(control_port, clear_control_port).map_err(|e| (StatusCode::BAD_REQUEST, e))?;
 
-    if serial.is_none() && interface.is_none() && control_change == ControlPortChange::Leave {
+    if serial_change == LinkFactChange::Leave
+        && interface_change == LinkFactChange::Leave
+        && control_change == ControlPortChange::Leave
+    {
         return Err((
             StatusCode::BAD_REQUEST,
-            "POST /dev-bench/link needs at least one of 'serial', 'interface', 'control_port' or \
-             'clear_control_port'"
+            "POST /dev-bench/link needs at least one of 'serial', 'interface', 'control_port', \
+             'clear_serial', 'clear_interface' or 'clear_control_port'"
                 .to_string(),
         ));
     }
 
     tokio::task::spawn_blocking(move || -> anyhow::Result<()> {
-        if let Some(serial) = serial {
-            embarch_topology::hardware::set_dev_bench_link_port_serial(&serial)?;
+        match serial_change {
+            LinkFactChange::Leave => {}
+            LinkFactChange::Set(serial) => embarch_topology::hardware::set_dev_bench_link_port_serial(&serial)?,
+            LinkFactChange::Clear => embarch_topology::hardware::clear_dev_bench_link_port_serial()?,
         }
-        if let Some(interface) = interface {
-            embarch_topology::hardware::set_dev_bench_link_port_interface(interface)?;
+        match interface_change {
+            LinkFactChange::Leave => {}
+            LinkFactChange::Set(interface) => {
+                embarch_topology::hardware::set_dev_bench_link_port_interface(interface)?
+            }
+            LinkFactChange::Clear => embarch_topology::hardware::clear_dev_bench_link_port_interface()?,
         }
         match control_change {
             ControlPortChange::Leave => {}
@@ -4601,6 +4644,26 @@ mod tests {
                 interface: Some(interface),
             }),
         }
+    }
+
+    #[test]
+    fn a_link_request_clears_a_declared_serial_or_interface_and_refuses_set_with_clear() {
+        let req: SetDevBenchLinkRequest = serde_json::from_str(r#"{"clear_serial":true}"#).unwrap();
+        assert_eq!(link_fact_change("serial", req.serial, req.clear_serial), Ok(LinkFactChange::Clear));
+        assert_eq!(link_fact_change("interface", req.interface, req.clear_interface), Ok(LinkFactChange::Leave));
+        let req: SetDevBenchLinkRequest = serde_json::from_str(r#"{"clear_interface":true}"#).unwrap();
+        assert_eq!(link_fact_change("interface", req.interface, req.clear_interface), Ok(LinkFactChange::Clear));
+        assert_eq!(link_fact_change("serial", req.serial, req.clear_serial), Ok(LinkFactChange::Leave));
+        let old: SetDevBenchLinkRequest = serde_json::from_str(r#"{"serial":"D1","interface":2}"#).unwrap();
+        assert_eq!(
+            link_fact_change("serial", old.serial, old.clear_serial),
+            Ok(LinkFactChange::Set("D1".to_string()))
+        );
+        assert_eq!(link_fact_change("interface", old.interface, old.clear_interface), Ok(LinkFactChange::Set(2)));
+        let both: SetDevBenchLinkRequest =
+            serde_json::from_str(r#"{"serial":"D1","clear_serial":true,"interface":2,"clear_interface":true}"#).unwrap();
+        assert!(link_fact_change("serial", both.serial, both.clear_serial).unwrap_err().contains("clear_serial"));
+        assert!(link_fact_change("interface", both.interface, both.clear_interface).is_err());
     }
 
     #[test]
