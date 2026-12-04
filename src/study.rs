@@ -5526,7 +5526,7 @@ mod tests {
     }
 
     fn analog_header() -> Vec<u8> {
-        use embarch_study_designer::analog::{encode_start_header, AnalogReference, StartHeader, START_HEADER_BYTES};
+        use embarch_study_designer::analog::{encode_start_header, AnalogReference, StartHeader, MAX_START_HEADER_BYTES};
         let header = StartHeader {
             sample_rate_hz: 32_000,
             resolution_bits: 12,
@@ -5538,9 +5538,11 @@ mod tests {
             input_name: heapless::String::try_from("A0").unwrap(),
             board: heapless::String::try_from("dk").unwrap(),
             image_version: heapless::String::try_from("1").unwrap(),
+            samples_per_block: Some(embarch_study_designer::analog::DEFAULT_SAMPLES_PER_BLOCK),
         };
-        let mut out = vec![0u8; START_HEADER_BYTES];
-        encode_start_header(&mut out, &header).unwrap();
+        let mut out = vec![0u8; MAX_START_HEADER_BYTES];
+        let n = encode_start_header(&mut out, &header).unwrap();
+        out.truncate(n);
         out
     }
 

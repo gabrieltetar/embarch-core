@@ -15,8 +15,8 @@
 //! costs an event row, never the capture.
 
 use embarch_study_designer::analog::{
-    decode_block, decode_start_header, AnalogBlock, IndexStep, IndexTracker, StartHeader,
-    BLOCK_MAGIC, START_HEADER_BYTES, START_MAGIC,
+    decode_block, decode_start_header, start_header_len, AnalogBlock, IndexStep, IndexTracker,
+    StartHeader, BLOCK_MAGIC, START_MAGIC_EAH2,
 };
 use embarch_study_designer::{Sample, Unit};
 
@@ -189,20 +189,23 @@ impl AnalogTapDecoder {
 
         if !self.started {
             // Four bytes decide whether a start header leads the stream.
-            if held.len() < START_MAGIC.len() {
+            if held.len() < START_MAGIC_EAH2.len() {
                 self.pending = held;
                 return events;
             }
             self.started = true;
-            if held[..START_MAGIC.len()] == START_MAGIC {
-                if held.len() < START_HEADER_BYTES {
+            if let Some(header_len) = start_header_len(&held) {
+                if held.len() < header_len {
                     // Wait for the rest of the header, and decide again then.
                     self.started = false;
                     self.pending = held;
                     return events;
                 }
-                match decode_start_header(&held[..START_HEADER_BYTES]) {
-                    Ok(header) if header.channel_count == self.channels => {
+                match decode_start_header(&held[..header_len]) {
+                    Ok(header)
+                        if header.channel_count == self.channels
+                            && header.samples_per_block.is_none_or(|frames| frames == self.frames) =>
+                    {
                         if let Some(declared) = self.declared_hz {
                             if declared != header.sample_rate_hz {
                                 events.push(AnalogEvent::RateMismatch {
@@ -213,7 +216,7 @@ impl AnalogTapDecoder {
                         }
                         self.header = Some(header.clone());
                         events.push(AnalogEvent::Header(header));
-                        pos = START_HEADER_BYTES;
+                        pos = header_len;
                     }
                     _ => {
                         // Skip to the next block magic, as `verify_blocks` does.
@@ -414,7 +417,9 @@ pub fn event_rows(event: &AnalogEvent, core_rx_utc_ms: u64) -> Vec<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use embarch_study_designer::analog::{encode_block, encode_start_header, AnalogReference, EventWord};
+    use embarch_study_designer::analog::{
+        encode_block, encode_start_header, AnalogReference, EventWord, MAX_START_HEADER_BYTES,
+    };
 
     pub const FRAMES: u16 = 256;
 
@@ -427,6 +432,10 @@ mod tests {
     }
 
     pub fn header_bytes(rate: u32) -> Vec<u8> {
+        header_bytes_with(rate, Some(FRAMES))
+    }
+
+    pub fn header_bytes_with(rate: u32, samples_per_block: Option<u16>) -> Vec<u8> {
         let header = StartHeader {
             sample_rate_hz: rate,
             resolution_bits: 12,
@@ -438,10 +447,38 @@ mod tests {
             input_name: heapless::String::try_from("A0").unwrap(),
             board: heapless::String::try_from("dk").unwrap(),
             image_version: heapless::String::try_from("1").unwrap(),
+            samples_per_block,
         };
-        let mut out = vec![0u8; START_HEADER_BYTES];
-        encode_start_header(&mut out, &header).unwrap();
+        let mut out = vec![0u8; MAX_START_HEADER_BYTES];
+        let n = encode_start_header(&mut out, &header).unwrap();
+        out.truncate(n);
         out
+    }
+
+    fn tap_events(stream: &[u8]) -> Vec<AnalogEvent> {
+        let mut dec = AnalogTapDecoder::new(1, FRAMES, None).unwrap();
+        let mut events = dec.push(stream, 1_000);
+        events.extend(dec.finish());
+        events
+    }
+
+    #[test]
+    fn an_eah1_header_still_leads_a_stream() {
+        let mut stream = header_bytes_with(32_000, None);
+        assert_eq!(&stream[..4], b"EAH1");
+        stream.extend(block_bytes(0, EventWord::from_raw(0), 1));
+        let events = tap_events(&stream);
+        assert!(matches!(&events[0], AnalogEvent::Header(h) if h.samples_per_block.is_none()));
+        assert_eq!(blocks_of(&events).len(), 1);
+    }
+
+    #[test]
+    fn an_eah2_header_that_disagrees_on_frames_is_refused_and_its_blocks_still_decode() {
+        let mut stream = header_bytes_with(32_000, Some(FRAMES / 2));
+        stream.extend(block_bytes(0, EventWord::from_raw(0), 1));
+        let events = tap_events(&stream);
+        assert!(matches!(&events[0], AnalogEvent::Refused { why: Refusal::Header, skipped_bytes: 77, .. }));
+        assert_eq!(blocks_of(&events).len(), 1);
     }
 
     fn blocks_of(events: &[AnalogEvent]) -> Vec<&DecodedBlock> {
